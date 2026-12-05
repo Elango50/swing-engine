@@ -1,0 +1,60 @@
+# Swing Engine — Nifty 100 cash-equity delivery
+
+A free-to-host Streamlit dashboard and GitHub Actions scanner for a deterministic four-gate Nifty 100 swing setup. The Upstox integration is **read-only**: it reads daily candles, quotes, delivery holdings, and GTT orders; it never places, modifies, or cancels an order. This project is research/alert software, not investment advice.
+
+## What is included
+
+- Two ₹25,000 slots (₹50,000 total) with BEL prefilled at 60 shares / ₹415, its active OCO GTT reference, trailing stop, and target; Slot 2 is cash with a SUNPHARMA watchlist.
+- Live per-slot sizing selector and a custom amount. The app recomputes whole-share quantity, allocated cash, estimated NSE/Upstox delivery charges, stop-risk, and net reward-to-risk without changing actual held shares.
+- Four deterministic hard gates using `pandas-ta-classic`; advisory XGBoost probability and VADER headline sentiment cannot override those gates.
+- CSV-driven daily-bar backtester with next-session-open entries, two configurable slots, conservative stop/target handling, 1.5× ATR trailing after +5%, estimated delivery costs, and slippage.
+- Upstox read-only historical candles, quote, long-term holdings, and GTT readers; optional Telegram alert hook.
+- Scheduled weekday GitHub Actions workflows at 3:05 PM IST (`09:35 UTC`) and 4:00 PM IST (`10:30 UTC`), plus manual dispatch.
+
+## Strategy rules
+
+1. **Nifty 50 regime:** close above SMA(50); fewer than five distribution days in the trailing 25 sessions. A distribution day is a close down at least 0.2% on higher volume than the prior session. If the broker feed does not supply usable index volume, Gate 1 fails closed rather than treating missing volume as zero distribution days.
+2. **Stage 2:** close > SMA(50) > SMA(150) > SMA(200), SMA(200) rising over 20 sessions, close at least 30% above the trailing 252-session low and no more than 25% below its 252-session high, and six-month return above Nifty 50.
+3. **Pullback / VCP:** green latest daily bar, close in the upper 40% of its range, volume no more than 90% of the *prior* 20-session average, low above the prior 10-session swing low, and close within 6% of SMA(50). A new-entry confirmation must be made from 3:00–3:25 PM IST.
+4. **Risk / fees:** stop is 2–7% below entry; trailing gap is 1.5× ATR(14); target is at least 6.5% above entry and estimated net reward-to-risk is at least 2.5:1.
+
+The scanner uses the trailing daily-bar API response and checks the confirmation clock. The 4:00 PM workflow is deliberately post-close only: Gate 3 is out of window, so it cannot produce a new entry alert. The 3:05 PM run is the scheduled confirmation run. A manual run outside the confirmation window also skips new entry checks. If both slots are occupied, the script returns before initializing Upstox or making market-data requests.
+
+## Run locally (Windows PowerShell)
+
+```powershell
+cd D:\dev\swing-engine-web
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+$env:UPSTOX_ACCESS_TOKEN = "your read-only OAuth access token"
+python -m streamlit run app.py
+```
+
+In Streamlit Community Cloud, deploy this repository with `app.py` as the entry point. Add credentials in **App settings → Secrets** (TOML):
+
+```toml
+UPSTOX_ACCESS_TOKEN = "..."
+TELEGRAM_BOT_TOKEN = "..."
+TELEGRAM_CHAT_ID = "..."
+```
+
+The Upstox access token expires according to the broker's OAuth policy; refresh/replace it when required. For GitHub Actions, add the same values as repository Actions secrets named `UPSTOX_ACCESS_TOKEN`, `TELEGRAM_BOT_TOKEN`, and `TELEGRAM_CHAT_ID`. Telegram secrets are optional; without both Telegram values, qualifying candidates are printed in the job log but not sent. Do not commit `.env` or `.streamlit/secrets.toml`.
+
+The API client uses normal bearer-token OAuth requests and does not rely on a fixed outbound IP, so it can run from a changing Jio IP or GitHub-hosted runner. Configure only read scopes for the Upstox app. The bot does not call any order-write endpoint.
+
+## Backtesting data
+
+Upload two CSV files in the Backtester tab: one equity and one Nifty 50 series. Each needs a `Date` (or `Timestamp`) column plus `Open`, `High`, `Low`, `Close`, and `Volume`. The backtester confirms signals on the daily bar and enters at the next session's open to avoid same-bar lookahead. When both stop and target fall within the same daily bar, it assumes the stop was hit first. Open positions are marked to market at the final close; the win rate and profit factor only use closed trades.
+
+## Fee model and caveats
+
+The estimate includes ₹20 brokerage per leg, 0.1% STT on both legs, 0.015% buy stamp duty, 0.00307% NSE transaction charges, 0.0001% SEBI turnover charges, 18% GST on brokerage/exchange/SEBI/DP charges, and one ₹20 CDSL delivery debit plus GST on sell. These are explicit assumptions, not a broker bill; update the constants in `core/costs.py` if the broker/exchange tariff changes. Slippage is separate and configurable in the backtest.
+
+Price history and quotes are subject to Upstox permissions, availability, rate limits, and exchange holidays. Daily history uses Upstox Historical Candle API V3, whose daily series supports the multi-year lookback required by the 200-day and 52-week rules. The scheduled scan resolves the current Nifty 100 list and Upstox NSE cash instrument keys from their published CSV files. If either source is unavailable or the universe cannot be mapped almost completely, the scan fails visibly rather than silently scanning a partial universe.
+
+## Validate
+
+```powershell
+python -m pytest -q
+```

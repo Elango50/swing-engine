@@ -1,0 +1,30 @@
+{
+  "slot_capital": 25000,
+  "currency": "INR",
+  "slots": [
+    {
+      "slot": 1,
+      "status": "active",
+      "symbol": "BEL",
+      "instrument_key": "NSE_EQ|INE263A01024",
+      "quantity": 60,
+      "entry_price": 415.0,
+      "entry_date": "2026-01-12",
+      "active_oco_gtt": "GTT-C26011200170817",
+      "trailing_stop": 397.9,
+      "target": 471.8,
+      "asset_type": "Delivery"
+    },
+    {
+      "slot": 2,
+      "status": "cash",
+      "cash": 25000.0,
+      "watchlist": {
+        "symbol": "SUNPHARMA",
+        "structural_floor": 1851.5,
+        "reclaim_trigger": 1875.0,
+        "asset_type": "Delivery"
+      }
+    }
+  ]
+}

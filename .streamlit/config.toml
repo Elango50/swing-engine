@@ -1,0 +1,14 @@
+[theme]
+base = "dark"
+primaryColor = "#0969DA"
+backgroundColor = "#0B1220"
+secondaryBackgroundColor = "#111827"
+textColor = "#E6EDF3"
+borderColor = "#30363D"
+codeBackgroundColor = "#161B22"
+font = "sans-serif"
+baseRadius = "8px"
+showWidgetBorder = true
+paddingTop = "1rem"
+paddingBottom = "2rem"
+chartCategoricalColors = ["#58A6FF", "#3FB950", "#DB61A2", "#A371F7", "#F85149", "#D29922", "#8B949E"]
