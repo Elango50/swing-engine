@@ -20,7 +20,7 @@ from core.data_loader import (
     resolve_instrument_keys,
 )
 from core.gates import ScanFunnel, atr_series
-from core.scanner import scan_nifty100, send_telegram_alert
+from core.scanner import NIFTY50_KEY, scan_nifty100, send_telegram_alert
 from core.upstox_service import UpstoxAPIError, UpstoxService
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
@@ -266,29 +266,49 @@ if scanner_tab.open:
         now = datetime.now(IST)
         live_window = clock_time(15, 0) <= now.time() <= clock_time(15, 25)
         scan_mode = "live" if live_window else "eod" if now.time() >= clock_time(15, 30) else None
+        dry_run_enabled = False
         if scan_mode is None:
             st.info("Manual scans are available from 3:00–3:25 PM IST or after 3:30 PM IST.")
+            dry_run_enabled = st.checkbox(
+                "Enable temporary dry-run scan",
+                value=False,
+                help="Uses the latest completed session for testing. Telegram alerts are disabled.",
+                key="temporary_dry_run_scan",
+            )
+            if dry_run_enabled:
+                st.warning("Test mode: this evaluates the latest completed daily candles and will not send Telegram alerts.")
         elif scan_mode == "eod":
             st.caption("End-of-day mode checks today's completed daily candles.")
         else:
             st.caption("Live mode refreshes the current daily bars with Upstox quotes when available.")
             if not _upstox_token():
                 st.warning("No Upstox token is configured; live quote confirmation is unavailable.")
-        send_alerts = st.checkbox("Send passed candidates to Telegram", value=False)
+        send_alerts = (
+            st.checkbox("Send passed candidates to Telegram", value=False)
+            if scan_mode is not None
+            else False
+        )
         if st.button(
-            "Run four-gate scan",
+            "Run temporary dry-run scan" if dry_run_enabled else "Run four-gate scan",
             type="primary",
             icon=":material/search:",
-            disabled=scan_mode is None,
+            disabled=scan_mode is None and not dry_run_enabled,
         ):
             try:
                 token = _upstox_token()
+                confirmation_time = now
+                if dry_run_enabled:
+                    with st.spinner("Finding the latest completed Nifty 50 session…"):
+                        index_result = _load_history("^NSEI", NIFTY50_KEY, 2, token)
+                    session_date = index_result.history.index[-1].date()
+                    confirmation_time = datetime.combine(session_date, clock_time(16, 0), tzinfo=IST)
+                    st.caption(f"Dry-run session: {session_date}. Telegram alerts are disabled.")
                 with st.spinner("Loading the Nifty 100 daily candles in batches…"):
                     candidates, failures, funnel = scan_nifty100(
                         UpstoxService(token) if token else None,
                         trade_capital=trade_capital,
-                        confirmed_at=now,
-                        mode=scan_mode,
+                        confirmed_at=confirmation_time,
+                        mode="eod" if dry_run_enabled else scan_mode,
                     )
                 if failures:
                     st.warning(f"{len(failures)} symbols could not be checked. See the details below.")
