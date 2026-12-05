@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 from core.costs import estimate_delivery_costs, minimum_target_for_rr, position_metrics
-from core.gates import atr_series, evaluate_gates, evaluate_market_regime
+from core.gates import GateResult, ScanFunnel, atr_series, evaluate_gates, evaluate_market_regime
 from core.data_loader import (
     HistoryResult,
     apply_live_quote,
@@ -22,14 +22,25 @@ NIFTY100_SYMBOL = "^NSEI"
 IST = ZoneInfo("Asia/Kolkata")
 
 
+def _funnel_from_regime(loaded: int, regime: GateResult) -> ScanFunnel:
+    metrics = regime.metrics
+    return ScanFunnel(
+        loaded=loaded,
+        gate1_regime="PASS" if regime.passed else "FAIL",
+        nifty50_close=metrics.get("nifty50_close"),
+        nifty50_sma50=metrics.get("nifty50_sma50"),
+        distribution_days_25=metrics.get("distribution_days_25"),
+    )
+
+
 def scan_nifty100(
     service: UpstoxService | None = None,
     *,
     trade_capital: float = 5_000,
     confirmed_at: datetime | None = None,
     mode: Literal["live", "eod"] | None = None,
-) -> tuple[list[dict[str, Any]], list[str]]:
-    """Scan the full universe without position state and return every qualifying ticket."""
+) -> tuple[list[dict[str, Any]], list[str], ScanFunnel]:
+    """Scan the full universe and return candidates, warnings, and gate funnel counts."""
     if trade_capital <= 0:
         raise ValueError("trade_capital must be positive.")
     confirmation = confirmed_at or datetime.now(IST)
@@ -65,17 +76,27 @@ def scan_nifty100(
         years=2,
         upstox=service,
     )
+    loaded = len({symbol for symbol in symbols if symbol in histories})
     index = histories.get(NIFTY100_SYMBOL)
     if index is None:
         reason = history_failures.get(NIFTY100_SYMBOL, "No Nifty 50 daily history returned.")
-        return [], failures + [f"Nifty 50: {reason}"]
+        return (
+            [],
+            failures + [f"Nifty 50: {reason}"],
+            ScanFunnel(loaded, "FAIL", None, None, None),
+        )
     nifty_history = index.history
     for symbol in symbols:
         if symbol in history_failures:
             failures.append(f"{symbol}: {history_failures[symbol]}")
 
     if mode == "eod" and index.history.index[-1].date() != local_confirmation.date():
-        return [], failures + ["Nifty 50 has no completed daily candle for the current IST session."]
+        regime = evaluate_market_regime(nifty_history, include_current_session=True)
+        return (
+            [],
+            failures + ["Nifty 50 has no completed daily candle for the current IST session."],
+            _funnel_from_regime(loaded, regime),
+        )
 
     histories_by_symbol: dict[str, tuple[HistoryResult, str | None] | None] = {
         symbol: (histories[symbol], mapping.get(symbol))
@@ -136,12 +157,20 @@ def scan_nifty100(
         quotes_applied = True
         gate_confirmation = quote_confirmation
 
-    include_current_session = mode == "eod"
+    include_current_session = mode == "eod" or quotes_applied
     regime = evaluate_market_regime(nifty_history, include_current_session=include_current_session)
+    funnel = _funnel_from_regime(loaded, regime)
     if not regime.passed:
-        return [], failures + [f"Global Gate 1 closed using {index.source}: {'; '.join(regime.reasons)}"]
+        return (
+            [],
+            failures + [f"Global Gate 1 closed using {index.source}: {'; '.join(regime.reasons)}"],
+            funnel,
+        )
 
     candidates: list[dict[str, Any]] = []
+    gate2_stage2 = 0
+    gate3_pullback = 0
+    gate4_rr_fees = 0
     for symbol, position in histories_by_symbol.items():
         if position is None:
             continue
@@ -169,6 +198,12 @@ def scan_nifty100(
         except (ValueError, RuntimeError) as exc:
             failures.append(f"{symbol}: {exc}")
             continue
+        if gates[0].passed and gates[1].passed:
+            gate2_stage2 += 1
+            if gates[2].passed:
+                gate3_pullback += 1
+                if gates[3].passed:
+                    gate4_rr_fees += 1
         if all(gate.passed for gate in gates):
             candidates.append(
                 {
@@ -193,7 +228,17 @@ def scan_nifty100(
                     ),
                 }
             )
-    return candidates, failures
+    funnel = ScanFunnel(
+        loaded=loaded,
+        gate1_regime=funnel.gate1_regime,
+        nifty50_close=funnel.nifty50_close,
+        nifty50_sma50=funnel.nifty50_sma50,
+        distribution_days_25=funnel.distribution_days_25,
+        gate2_stage2=gate2_stage2,
+        gate3_pullback=gate3_pullback,
+        gate4_rr_fees=gate4_rr_fees,
+    )
+    return candidates, failures, funnel
 
 
 def send_telegram_alert(candidate: dict[str, Any], *, token: str, chat_id: str, timeout: float = 10.0) -> None:

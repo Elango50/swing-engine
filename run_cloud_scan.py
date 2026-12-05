@@ -46,11 +46,23 @@ def main(requested_mode: str | None = None) -> int:
         if service is None:
             print("Upstox token unavailable; using Yahoo Finance history.")
 
-        candidates, failures = scan_nifty100(
+        candidates, failures, funnel = scan_nifty100(
             service,
             trade_capital=5_000,
             confirmed_at=now,
             mode=mode,
+        )
+        print(
+            "SCAN FUNNEL: "
+            f"Loaded {funnel.loaded} -> Gate 1 {funnel.gate1_regime} -> "
+            f"Gate 2 {funnel.gate2_stage2} -> Gate 3 {funnel.gate3_pullback} -> "
+            f"Gate 4 {funnel.gate4_rr_fees}"
+        )
+        print(
+            "GATE 1 DETAILS: "
+            f"Nifty 50 close={funnel.nifty50_close if funnel.nifty50_close is not None else 'N/A'}, "
+            f"50-DMA={funnel.nifty50_sma50 if funnel.nifty50_sma50 is not None else 'N/A'}, "
+            f"distribution days/25={funnel.distribution_days_25 if funnel.distribution_days_25 is not None else 'N/A'}"
         )
         for failure in failures:
             print(f"SCAN WARNING: {failure}")

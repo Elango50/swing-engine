@@ -1,7 +1,8 @@
 """Deterministic four-gate delivery swing strategy rules."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -17,9 +18,22 @@ class GateResult:
     name: str
     passed: bool
     reasons: tuple[str, ...]
+    metrics: dict[str, float | int | None] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, object]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class ScanFunnel:
+    loaded: int
+    gate1_regime: Literal["PASS", "FAIL"]
+    nifty50_close: float | None
+    nifty50_sma50: float | None
+    distribution_days_25: int | None
+    gate2_stage2: int = 0
+    gate3_pullback: int = 0
+    gate4_rr_fees: int = 0
 
 
 def normalize_ohlcv(frame: pd.DataFrame) -> pd.DataFrame:
@@ -57,8 +71,14 @@ def evaluate_market_regime(
     """Evaluate the Nifty 50 gate, failing closed when distribution volume is missing."""
     data = normalize_ohlcv(index_history)
     sma50 = ta.sma(data["close"], length=50)
+    close = float(data["close"].iloc[-1])
+    sma50_value = (
+        float(sma50.iloc[-1])
+        if sma50 is not None and pd.notna(sma50.iloc[-1])
+        else None
+    )
     reasons: list[str] = []
-    if sma50 is None or pd.isna(sma50.iloc[-1]) or float(data["close"].iloc[-1]) <= float(sma50.iloc[-1]):
+    if sma50_value is None or close <= sma50_value:
         reasons.append("Nifty 50 is not above its 50-DMA.")
     completed_sessions = data
     if not include_current_session and data.index[-1].date() == datetime.now(IST).date():
@@ -69,7 +89,17 @@ def evaluate_market_regime(
     count = distribution_days(completed_sessions)
     if count >= 5:
         reasons.append(f"{count} distribution days in the trailing 25 sessions (must be < 5).")
-    return GateResult(1, "Nifty 50 regime", not reasons, tuple(reasons) or ("Regime checks passed.",))
+    return GateResult(
+        1,
+        "Nifty 50 regime",
+        not reasons,
+        tuple(reasons) or ("Regime checks passed.",),
+        metrics={
+            "nifty50_close": close,
+            "nifty50_sma50": sma50_value,
+            "distribution_days_25": count,
+        },
+    )
 
 
 def atr_series(history: pd.DataFrame, length: int = 14) -> pd.Series:

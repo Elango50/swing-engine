@@ -7,6 +7,7 @@ A free-to-host, mobile-responsive Streamlit dashboard and GitHub Actions scanner
 - One `Trade Capital (₹)` input (default ₹5,000; adjustable from ₹5,000 to ₹1,00,000) shared by the ticket calculator, scanner, and backtester.
 - A delivery order-ticket calculator with whole-share quantity, 4% initial stop-loss, 1.5× ATR(14) trailing gap, target at least 6.5% with net reward-to-risk at least 2.5:1, estimated round-trip fees, and net profit at target.
 - Four deterministic hard gates using `pandas-ta-classic`; advisory XGBoost probability and VADER headline sentiment cannot override those gates.
+- Each scan reports a funnel with valid OHLCV loaded, Gate 1 status and Nifty 50 diagnostics, and cumulative Gate 2–4 pass counts in the dashboard and Actions logs.
 - Automatic daily OHLCV retrieval through `core/data_loader.py`: Upstox Historical Candle V3 for the recent year and batched Yahoo Finance (`SYMBOL.NS`, `^NSEI`) fallback/history for 3-, 5-, or 10-year runs. Recent Upstox candles take precedence on overlapping dates.
 - Single-position daily-bar backtester with next-session-open entries, conservative stop/target handling, 1.5× ATR trailing after +5%, estimated delivery costs, and slippage.
 - Upstox read-only historical candles, quotes, delivery holdings, and GTT readers; qualifying scanner tickets are sent to Telegram for manual review.

@@ -125,15 +125,19 @@ def nifty100_instrument_map(*, timeout: float = 20.0) -> dict[str, str]:
     except (requests.RequestException, KeyError, ValueError, pd.errors.ParserError) as exc:
         raise UpstoxAPIError(f"Could not load Nifty 100 membership or Upstox instruments: {exc}") from exc
 
-    required = {"instrument_key", "trading_symbol", "exchange", "instrument_type"}
-    if not required.issubset(master.columns) or "Symbol" not in members.columns:
+    symbol_column = next(
+        (column for column in ("trading_symbol", "tradingsymbol") if column in master.columns),
+        None,
+    )
+    required = {"instrument_key", "exchange", "instrument_type"}
+    if symbol_column is None or not required.issubset(master.columns) or "Symbol" not in members.columns:
         raise UpstoxAPIError("Nifty 100 or Upstox instrument file has an unexpected schema.")
     equity = master[
         (master["exchange"] == "NSE_EQ")
         & (master["instrument_type"].astype(str).str.upper().isin({"EQUITY", "EQ"}))
     ].copy()
-    equity["trading_symbol"] = equity["trading_symbol"].astype(str).str.strip().str.upper()
-    equity = equity.drop_duplicates("trading_symbol", keep="first").set_index("trading_symbol")
+    equity[symbol_column] = equity[symbol_column].astype(str).str.strip().str.upper()
+    equity = equity.drop_duplicates(symbol_column, keep="first").set_index(symbol_column)
     mapping = {
         symbol: str(equity.at[symbol, "instrument_key"])
         for symbol in symbols

@@ -19,7 +19,7 @@ from core.data_loader import (
     load_daily_history,
     resolve_instrument_keys,
 )
-from core.gates import atr_series
+from core.gates import ScanFunnel, atr_series
 from core.scanner import scan_nifty100, send_telegram_alert
 from core.upstox_service import UpstoxAPIError, UpstoxService
 
@@ -104,6 +104,33 @@ def _render_ticket_metrics(
         st.metric("Round-trip fees", _currency(fees))
         st.metric("Net profit at target", _currency(net_profit))
         st.metric("Net reward-to-risk", f"{net_reward_to_risk:.2f}:1")
+
+
+def _render_scan_funnel(funnel: ScanFunnel) -> None:
+    st.subheader("Gate-by-gate funnel")
+    with st.container(horizontal=True, gap="small"):
+        st.metric("Loaded", funnel.loaded, border=True)
+        st.metric("Gate 1 · Regime", funnel.gate1_regime, border=True)
+        st.metric("Gate 2 · Stage 2", funnel.gate2_stage2, border=True)
+        st.metric("Gate 3 · Pullback", funnel.gate3_pullback, border=True)
+        st.metric("Gate 4 · RR / fees", funnel.gate4_rr_fees, border=True)
+
+    nifty_close = (
+        f"{funnel.nifty50_close:,.2f}" if funnel.nifty50_close is not None else "N/A"
+    )
+    nifty_sma50 = (
+        f"{funnel.nifty50_sma50:,.2f}" if funnel.nifty50_sma50 is not None else "N/A"
+    )
+    distribution_days = (
+        str(funnel.distribution_days_25)
+        if funnel.distribution_days_25 is not None
+        else "N/A"
+    )
+    st.caption(
+        f"Gate 1 diagnostics · Nifty 50 close: {nifty_close} · "
+        f"50-DMA: {nifty_sma50} · distribution days (25 sessions): {distribution_days}. "
+        "Loaded counts symbols with valid OHLCV; missing or stale candles appear in scan warnings."
+    )
 
 
 st.title("Nifty 100 swing engine", icon=":material/query_stats:")
@@ -257,7 +284,7 @@ if scanner_tab.open:
             try:
                 token = _upstox_token()
                 with st.spinner("Loading the Nifty 100 daily candles in batches…"):
-                    candidates, failures = scan_nifty100(
+                    candidates, failures, funnel = scan_nifty100(
                         UpstoxService(token) if token else None,
                         trade_capital=trade_capital,
                         confirmed_at=now,
@@ -268,8 +295,11 @@ if scanner_tab.open:
                     with st.expander("Scan warnings"):
                         for failure in failures:
                             st.write(failure)
-                if not candidates:
+                if candidates:
+                    st.success(f"{len(candidates)} symbol(s) passed all four hard gates.")
+                else:
                     st.info("No symbol passed all four hard gates in this scan.")
+                _render_scan_funnel(funnel)
                 for candidate in candidates:
                     with st.container(border=True):
                         st.subheader(f"{candidate['symbol']} · {candidate['confirmation_mode']} setup")

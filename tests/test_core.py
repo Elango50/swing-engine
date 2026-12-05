@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import requests
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from core.advisory import news_advisory, pullback_probability
 from core.backtest import run_backtest
@@ -13,7 +13,7 @@ from core.costs import estimate_delivery_costs, minimum_target_for_rr, position_
 from core.data_loader import HistoryResult
 from core.gates import GateResult, distribution_days, evaluate_gates, evaluate_market_regime
 from core.scanner import scan_nifty100, send_telegram_alert
-from core.upstox_service import UpstoxService
+from core.upstox_service import UpstoxService, nifty100_instrument_map
 
 
 def _bars(periods: int = 360) -> pd.DataFrame:
@@ -73,6 +73,15 @@ def test_market_regime_fails_closed_when_index_volume_is_unavailable() -> None:
     result = evaluate_market_regime(bars)
     assert not result.passed
     assert any("volume is unavailable" in reason for reason in result.reasons)
+
+
+def test_market_regime_returns_funnel_diagnostics() -> None:
+    bars = _bars(80)
+    result = evaluate_market_regime(bars)
+
+    assert result.metrics["nifty50_close"] == bars["close"].iloc[-1]
+    assert result.metrics["nifty50_sma50"] == pytest.approx(bars["close"].rolling(50).mean().iloc[-1])
+    assert result.metrics["distribution_days_25"] == 0
 
 
 def test_xgboost_advisory_probability_is_bounded() -> None:
@@ -157,18 +166,49 @@ def test_eod_scanner_is_stateless_and_returns_all_qualifying_candidates() -> Non
     history.index = history.index[:-1].append(pd.DatetimeIndex([pd.Timestamp(today)]))
     index = HistoryResult(history, "Yahoo Finance")
     stock = HistoryResult(history, "Yahoo Finance")
-    histories = {"^NSEI": index, "BEL": stock, "TCS": stock}
+    symbols = ["BEL", "TCS", "INFY", "HDFCBANK", "ICICIBANK"]
+    histories = {"^NSEI": index, **{symbol: stock for symbol in symbols}}
     passed_gates = [GateResult(number, f"Gate {number}", True, ("passed",)) for number in range(1, 5)]
+    failed_stage2 = [
+        GateResult(1, "Gate 1", True, ("passed",)),
+        GateResult(2, "Gate 2", False, ("failed",)),
+        GateResult(3, "Gate 3", True, ("passed",)),
+        GateResult(4, "Gate 4", True, ("passed",)),
+    ]
+    failed_pullback = [
+        GateResult(1, "Gate 1", True, ("passed",)),
+        GateResult(2, "Gate 2", True, ("passed",)),
+        GateResult(3, "Gate 3", False, ("failed",)),
+        GateResult(4, "Gate 4", True, ("passed",)),
+    ]
+    failed_risk = [
+        GateResult(1, "Gate 1", True, ("passed",)),
+        GateResult(2, "Gate 2", True, ("passed",)),
+        GateResult(3, "Gate 3", True, ("passed",)),
+        GateResult(4, "Gate 4", False, ("failed",)),
+    ]
+    regime = GateResult(
+        1,
+        "Regime",
+        True,
+        ("passed",),
+        metrics={
+            "nifty50_close": 26_000.0,
+            "nifty50_sma50": 25_500.0,
+            "distribution_days_25": 2,
+        },
+    )
+    evaluation_results = [passed_gates, passed_gates, failed_stage2, failed_pullback, failed_risk]
     confirmation = datetime.combine(today, datetime.min.time(), tzinfo=ZoneInfo("Asia/Kolkata")).replace(hour=16)
     with (
-        patch("core.scanner.fetch_nifty100_symbols", return_value=["BEL", "TCS"]),
+        patch("core.scanner.fetch_nifty100_symbols", return_value=symbols),
         patch("core.scanner.resolve_instrument_keys", return_value={}),
         patch("core.scanner.load_daily_histories", return_value=(histories, {})),
-        patch("core.scanner.evaluate_market_regime", return_value=GateResult(1, "Regime", True, ("passed",))),
-        patch("core.scanner.evaluate_gates", return_value=passed_gates) as evaluate,
+        patch("core.scanner.evaluate_market_regime", return_value=regime),
+        patch("core.scanner.evaluate_gates", side_effect=evaluation_results) as evaluate,
         patch("core.scanner.atr_series", return_value=pd.Series([2.0], index=[history.index[-1]])),
     ):
-        candidates, failures = scan_nifty100(
+        candidates, failures, funnel = scan_nifty100(
             trade_capital=5_000,
             confirmed_at=confirmation,
             mode="eod",
@@ -181,6 +221,56 @@ def test_eod_scanner_is_stateless_and_returns_all_qualifying_candidates() -> Non
     assert all(candidate["trailing_gap"] == 3.0 for candidate in candidates)
     assert evaluate.call_args.kwargs["require_confirmation_window"] is False
     assert evaluate.call_args.kwargs["include_current_session"] is True
+    assert funnel.loaded == 5
+    assert funnel.gate1_regime == "PASS"
+    assert funnel.gate2_stage2 == 4
+    assert funnel.gate3_pullback == 3
+    assert funnel.gate4_rr_fees == 2
+    assert funnel.nifty50_close == 26_000.0
+    assert funnel.nifty50_sma50 == 25_500.0
+    assert funnel.distribution_days_25 == 2
+
+
+def test_scanner_reports_gate1_failure_and_zero_downstream_counts() -> None:
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    history = _bars(360)
+    history.index = pd.bdate_range(end=today, periods=len(history))
+    history.index = history.index[:-1].append(pd.DatetimeIndex([pd.Timestamp(today)]))
+    stock = HistoryResult(history, "Yahoo Finance")
+    regime = GateResult(
+        1,
+        "Regime",
+        False,
+        ("Nifty 50 is not above its 50-DMA.",),
+        metrics={
+            "nifty50_close": 24_000.0,
+            "nifty50_sma50": 24_500.0,
+            "distribution_days_25": 1,
+        },
+    )
+    confirmation = datetime.combine(today, datetime.min.time(), tzinfo=ZoneInfo("Asia/Kolkata")).replace(hour=16)
+
+    with (
+        patch("core.scanner.fetch_nifty100_symbols", return_value=["BEL"]),
+        patch("core.scanner.resolve_instrument_keys", return_value={}),
+        patch(
+            "core.scanner.load_daily_histories",
+            return_value=({"^NSEI": stock, "BEL": stock}, {}),
+        ),
+        patch("core.scanner.evaluate_market_regime", return_value=regime),
+        patch("core.scanner.evaluate_gates") as evaluate,
+    ):
+        candidates, failures, funnel = scan_nifty100(confirmed_at=confirmation, mode="eod")
+
+    assert candidates == []
+    assert any("Global Gate 1 closed" in failure for failure in failures)
+    assert funnel.loaded == 1
+    assert funnel.gate1_regime == "FAIL"
+    assert funnel.gate2_stage2 == funnel.gate3_pullback == funnel.gate4_rr_fees == 0
+    assert funnel.nifty50_close == 24_000.0
+    assert funnel.nifty50_sma50 == 24_500.0
+    assert funnel.distribution_days_25 == 1
+    evaluate.assert_not_called()
 
 
 def test_telegram_errors_never_expose_bot_token() -> None:
@@ -290,3 +380,25 @@ def test_historical_reader_uses_multi_year_v3_daily_endpoint() -> None:
         "/v3/historical-candle/NSE_EQ%7CINE263A01024/days/1/2026-01-02/2025-01-01"
     )
     assert history["close"].tolist() == [100.0, 102.0]
+
+
+def test_instrument_map_accepts_current_upstox_tradingsymbol_column() -> None:
+    symbols = [f"SYMBOL{index}" for index in range(90)]
+    members = pd.DataFrame({"Symbol": symbols})
+    master = pd.DataFrame(
+        {
+            "instrument_key": [f"NSE_EQ|{symbol}" for symbol in symbols],
+            "tradingsymbol": symbols,
+            "exchange": ["NSE_EQ"] * len(symbols),
+            "instrument_type": ["EQ"] * len(symbols),
+        }
+    )
+    response = Mock(content=b"")
+
+    with (
+        patch("core.upstox_service.requests.get", return_value=response),
+        patch("core.upstox_service.pd.read_csv", side_effect=[members, master]),
+    ):
+        mapping = nifty100_instrument_map()
+
+    assert mapping == {symbol: f"NSE_EQ|{symbol}" for symbol in symbols}
