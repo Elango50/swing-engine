@@ -1,22 +1,31 @@
 """Nifty 100 read-only scan and Telegram notification helpers."""
 
-from datetime import datetime
+from datetime import datetime, time
 from typing import Any
+from zoneinfo import ZoneInfo
 
-import pandas as pd
 import requests
 
 from core.costs import minimum_target_for_rr
 from core.gates import evaluate_gates, evaluate_market_regime
+from core.market_data import (
+    HistoryResult,
+    apply_live_quote,
+    fetch_nifty100_symbols,
+    load_daily_history,
+    resolve_instrument_keys,
+)
 from core.portfolio import available_slots
-from core.upstox_service import UpstoxService, nifty100_instrument_map
+from core.upstox_service import UpstoxAPIError, UpstoxService
 
 NIFTY50_KEY = "NSE_INDEX|Nifty 50"
+NIFTY100_SYMBOL = "^NSEI"
+IST = ZoneInfo("Asia/Kolkata")
 
 
 def scan_nifty100(
     state: dict[str, Any],
-    service: UpstoxService,
+    service: UpstoxService | None = None,
     *,
     confirmed_at: datetime | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
@@ -25,17 +34,90 @@ def scan_nifty100(
     if capacity == 0:
         return [], []
 
-    nifty_history = service.historical_candles(NIFTY50_KEY)
+    index = load_daily_history(NIFTY100_SYMBOL, instrument_key=NIFTY50_KEY, years=2, upstox=service)
+    nifty_history = index.history
+    symbols = fetch_nifty100_symbols()
+    try:
+        mapping = resolve_instrument_keys(service)
+    except UpstoxAPIError as exc:
+        mapping = {}
+        failures = [f"Upstox instrument map unavailable; Yahoo Finance fallback will be used: {exc}"]
+    else:
+        failures = []
+    histories: dict[str, tuple[Any, str | None] | None] = {}
+    for symbol in symbols:
+        instrument_key = mapping.get(symbol)
+        try:
+            result = load_daily_history(symbol, instrument_key=instrument_key, years=2, upstox=service)
+        except (ValueError, RuntimeError) as exc:
+            failures.append(f"{symbol}: {exc}")
+            continue
+        histories[symbol] = (result, instrument_key)
+
+    confirmation = confirmed_at or datetime.now(IST)
+    if confirmation.tzinfo is None:
+        confirmation = confirmation.replace(tzinfo=IST)
+    local_confirmation = confirmation.astimezone(IST)
+    quotes_applied = False
+    gate_confirmation = confirmation
+    if service is not None and mapping and time(15, 0) <= local_confirmation.time() <= time(15, 25):
+        quote_confirmation = datetime.now(IST)
+        if not time(15, 0) <= quote_confirmation.time() <= time(15, 25):
+            raise ValueError("The scan completed data loading outside the live 3:00–3:25 PM IST confirmation window.")
+        quote_keys = [NIFTY50_KEY] + [
+            instrument_key
+            for _, instrument_key in histories.values()
+            if instrument_key is not None
+        ]
+        quotes = service.quotes(quote_keys)
+        quote_confirmation = datetime.now(IST)
+        if not time(15, 0) <= quote_confirmation.time() <= time(15, 25):
+            raise ValueError("Upstox quotes arrived outside the live 3:00–3:25 PM IST confirmation window.")
+        quote_by_instrument = {
+            str(payload.get("instrument_token", "")): payload
+            for payload in quotes.values()
+            if payload.get("instrument_token")
+        }
+        index_quote = quote_by_instrument.get(NIFTY50_KEY)
+        if index_quote is None:
+            raise UpstoxAPIError("Upstox returned no current-session Nifty 50 quote for Gate 1 confirmation.")
+        nifty_history = apply_live_quote(nifty_history, index_quote, observed_at=quote_confirmation)
+        for symbol, position in histories.items():
+            if position is None:
+                continue
+            result, instrument_key = position
+            if instrument_key is None:
+                continue
+            quote = quote_by_instrument.get(instrument_key)
+            if quote is None:
+                failures.append(f"{symbol}: no Upstox full-market quote returned for confirmation.")
+                histories[symbol] = None
+                continue
+            try:
+                updated_history = apply_live_quote(result.history, quote, observed_at=quote_confirmation)
+            except ValueError as exc:
+                failures.append(f"{symbol}: live quote rejected: {exc}")
+                histories[symbol] = None
+                continue
+            histories[symbol] = (
+                HistoryResult(updated_history, f"{result.source} + live Upstox quote"),
+                instrument_key,
+            )
+        quotes_applied = True
+        gate_confirmation = quote_confirmation
+
     regime = evaluate_market_regime(nifty_history)
     if not regime.passed:
-        return [], [f"Global Gate 1 closed: {'; '.join(regime.reasons)}"]
-    mapping = nifty100_instrument_map()
+        return [], failures + [f"Global Gate 1 closed using {index.source}: {'; '.join(regime.reasons)}"]
+
     candidates: list[dict[str, Any]] = []
-    failures: list[str] = []
     slot_capital = float(state["slot_capital"])
-    for symbol, instrument_key in mapping.items():
+    for symbol, position in histories.items():
+        if position is None:
+            continue
+        result, instrument_key = position
+        history = result.history
         try:
-            history = service.historical_candles(instrument_key)
             entry = float(history["close"].iloc[-1])
             stop = entry * 0.96
             target = minimum_target_for_rr(slot_capital, entry, stop)
@@ -45,7 +127,7 @@ def scan_nifty100(
                 entry_price=entry,
                 stop_price=stop,
                 target_price=target,
-                confirmed_at=confirmed_at,
+                confirmed_at=gate_confirmation,
                 slot_capital=slot_capital,
             )
         except (ValueError, RuntimeError) as exc:
@@ -61,6 +143,8 @@ def scan_nifty100(
                     "target_price": target,
                     "gates": gates,
                     "history": history,
+                    "data_source": result.source,
+                    "market_data_source": f"{index.source} + live Upstox quote" if quotes_applied else index.source,
                 }
             )
     return candidates[:capacity], failures

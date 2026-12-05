@@ -7,7 +7,8 @@ A free-to-host Streamlit dashboard and GitHub Actions scanner for a deterministi
 - Two ₹25,000 slots (₹50,000 total) with BEL prefilled at 60 shares / ₹415, its active OCO GTT reference, trailing stop, and target; Slot 2 is cash with a SUNPHARMA watchlist.
 - Live per-slot sizing selector and a custom amount. The app recomputes whole-share quantity, allocated cash, estimated NSE/Upstox delivery charges, stop-risk, and net reward-to-risk without changing actual held shares.
 - Four deterministic hard gates using `pandas-ta-classic`; advisory XGBoost probability and VADER headline sentiment cannot override those gates.
-- CSV-driven daily-bar backtester with next-session-open entries, two configurable slots, conservative stop/target handling, 1.5× ATR trailing after +5%, estimated delivery costs, and slippage.
+- Automatic daily OHLCV retrieval: Upstox Historical Candle V3 for recent official candles, Yahoo Finance (`SYMBOL.NS`, `^NSEI`) as the no-token/failure fallback and for multi-year history; recent Upstox rows take precedence when histories overlap.
+- Daily-bar backtester with one-click automatic data fetch (1, 3, or 5 years), next-session-open entries, two configurable slots, conservative stop/target handling, 1.5× ATR trailing after +5%, estimated delivery costs, and slippage.
 - Upstox read-only historical candles, quote, long-term holdings, and GTT readers; optional Telegram alert hook.
 - Scheduled weekday GitHub Actions workflows at 3:05 PM IST (`09:35 UTC`) and 4:00 PM IST (`10:30 UTC`), plus manual dispatch.
 
@@ -27,31 +28,33 @@ cd D:\dev\swing-engine-web
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-$env:UPSTOX_ACCESS_TOKEN = "your read-only OAuth access token"
+# Optional: Upstox improves recent data; Yahoo Finance works without this token.
+$env:UPSTOX_ANALYTICS_TOKEN = "your read-only Upstox token"
 python -m streamlit run app.py
 ```
 
-In Streamlit Community Cloud, deploy this repository with `app.py` as the entry point. Add credentials in **App settings → Secrets** (TOML):
+In Streamlit Community Cloud, deploy this repository with `app.py` as the entry point. Add the optional Upstox and Telegram credentials in **App settings → Secrets** (TOML). Without an Upstox token, daily OHLCV and backtesting continue through Yahoo Finance:
 
 ```toml
+UPSTOX_ANALYTICS_TOKEN = "..."
 UPSTOX_ACCESS_TOKEN = "..."
 TELEGRAM_BOT_TOKEN = "..."
 TELEGRAM_CHAT_ID = "..."
 ```
 
-The Upstox access token expires according to the broker's OAuth policy; refresh/replace it when required. For GitHub Actions, add the same values as repository Actions secrets named `UPSTOX_ACCESS_TOKEN`, `TELEGRAM_BOT_TOKEN`, and `TELEGRAM_CHAT_ID`. Telegram secrets are optional; without both Telegram values, qualifying candidates are printed in the job log but not sent. Do not commit `.env` or `.streamlit/secrets.toml`.
+Upstox values are optional for historical data; the app tries Upstox first when a token and instrument key are available, falls back to Yahoo if that request fails, and uses Yahoo for 3/5-year history while overlaying available recent Upstox candles. A live Upstox quote refreshes the current daily bar during the 3:00–3:25 PM IST scan window. The Upstox token expires according to the broker's OAuth policy; refresh/replace it when required. For GitHub Actions, add `UPSTOX_ANALYTICS_TOKEN` (or `UPSTOX_ACCESS_TOKEN`) as a repository Actions secret; Telegram values `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are optional. Without Telegram values, qualifying candidates are printed in the job log but not sent. Do not commit `.env` or `.streamlit/secrets.toml`.
 
 The API client uses normal bearer-token OAuth requests and does not rely on a fixed outbound IP, so it can run from a changing Jio IP or GitHub-hosted runner. Configure only read scopes for the Upstox app. The bot does not call any order-write endpoint.
 
-## Backtesting data
+## Automatic backtesting data
 
-Upload two CSV files in the Backtester tab: one equity and one Nifty 50 series. Each needs a `Date` (or `Timestamp`) column plus `Open`, `High`, `Low`, `Close`, and `Volume`. The backtester confirms signals on the daily bar and enters at the next session's open to avoid same-bar lookahead. When both stop and target fall within the same daily bar, it assumes the stop was hit first. Open positions are marked to market at the final close; the win rate and profit factor only use closed trades.
+Select an NSE symbol and a 3-, 5-, or 10-year daily history in the Backtester tab, then press **Fetch candles & run backtest**. No CSV or manual OHLCV download is needed. The Nifty 50 benchmark is fetched automatically from Upstox or Yahoo Finance (`^NSEI`); equity history uses Yahoo's `.NS` ticker and merges current Upstox candles when available. The backtester confirms signals on the daily bar and enters at the next session's open to avoid same-bar lookahead. When both stop and target fall within the same daily bar, it assumes the stop was hit first. Open positions are marked to market at the final close; the win rate and profit factor only use closed trades.
 
 ## Fee model and caveats
 
 The estimate includes ₹20 brokerage per leg, 0.1% STT on both legs, 0.015% buy stamp duty, 0.00307% NSE transaction charges, 0.0001% SEBI turnover charges, 18% GST on brokerage/exchange/SEBI/DP charges, and one ₹20 CDSL delivery debit plus GST on sell. These are explicit assumptions, not a broker bill; update the constants in `core/costs.py` if the broker/exchange tariff changes. Slippage is separate and configurable in the backtest.
 
-Price history and quotes are subject to Upstox permissions, availability, rate limits, and exchange holidays. Daily history uses Upstox Historical Candle API V3, whose daily series supports the multi-year lookback required by the 200-day and 52-week rules. The scheduled scan resolves the current Nifty 100 list and Upstox NSE cash instrument keys from their published CSV files. If either source is unavailable or the universe cannot be mapped almost completely, the scan fails visibly rather than silently scanning a partial universe.
+Price history and quotes are subject to Upstox/Yahoo availability, rate limits, and exchange holidays. Upstox Historical Candle V3 provides the recent official bars; Yahoo history extends multi-year backtests and can run without an Upstox token. The scheduled scan resolves current Nifty 100 constituents from the published NSE Indices file. If the Upstox instrument map is unavailable, the scan reports the warning and uses Yahoo's `.NS` symbols; if the constituent list itself is unavailable or materially incomplete, the scan fails visibly rather than silently scanning a partial universe.
 
 ## Validate
 

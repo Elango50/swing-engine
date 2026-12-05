@@ -30,7 +30,10 @@ def main() -> int:
         print("Outside the 3:00–3:25 PM IST confirmation window; post-close run will not generate new entry alerts.")
         return 0
 
-    service = UpstoxService()
+    access_token = os.getenv("UPSTOX_ANALYTICS_TOKEN") or os.getenv("UPSTOX_ACCESS_TOKEN")
+    service = UpstoxService(access_token) if access_token else None
+    if service is None:
+        print("Upstox token unavailable; using Yahoo Finance daily history.")
     candidates, failures = scan_nifty100(state, service, confirmed_at=now)
     for failure in failures:
         print(f"SCAN WARNING: {failure}")

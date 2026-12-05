@@ -1,9 +1,10 @@
 """Read-only Upstox market, portfolio, and GTT API client."""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import os
 from typing import Any
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
@@ -15,7 +16,11 @@ class UpstoxAPIError(RuntimeError):
 
 class UpstoxService:
     def __init__(self, access_token: str | None = None, *, timeout: float = 20.0) -> None:
-        self.access_token = access_token or os.getenv("UPSTOX_ACCESS_TOKEN")
+        self.access_token = (
+            access_token
+            or os.getenv("UPSTOX_ANALYTICS_TOKEN")
+            or os.getenv("UPSTOX_ACCESS_TOKEN")
+        )
         if not self.access_token:
             raise ValueError("Set the read-only UPSTOX_ACCESS_TOKEN environment secret.")
         self.timeout = timeout
@@ -50,7 +55,7 @@ class UpstoxService:
         from_date: date | None = None,
         to_date: date | None = None,
     ) -> pd.DataFrame:
-        end = to_date or date.today()
+        end = to_date or datetime.now(ZoneInfo("Asia/Kolkata")).date()
         start = from_date or end - timedelta(days=550)
         key = quote(instrument_key, safe="")
         data = self._get(f"/v3/historical-candle/{key}/days/1/{end.isoformat()}/{start.isoformat()}")
@@ -66,6 +71,19 @@ class UpstoxService:
         data = self._get("/v2/market-quote/quotes", params={"instrument_key": instrument_key})
         if not data:
             raise UpstoxAPIError(f"No quote returned for {instrument_key}.")
+        return data
+
+    def quotes(self, instrument_keys: list[str]) -> dict[str, dict[str, Any]]:
+        if not instrument_keys:
+            return {}
+        if len(instrument_keys) > 500:
+            raise ValueError("Upstox supports at most 500 instruments per full-quote request.")
+        data = self._get(
+            "/v2/market-quote/quotes",
+            params={"instrument_key": ",".join(instrument_keys)},
+        )
+        if not isinstance(data, dict):
+            raise UpstoxAPIError("Upstox full-quote response did not contain an instrument mapping.")
         return data
 
     def holdings(self) -> list[dict[str, Any]]:

@@ -56,10 +56,13 @@ def evaluate_market_regime(index_history: pd.DataFrame) -> GateResult:
     reasons: list[str] = []
     if sma50 is None or pd.isna(sma50.iloc[-1]) or float(data["close"].iloc[-1]) <= float(sma50.iloc[-1]):
         reasons.append("Nifty 50 is not above its 50-DMA.")
-    trailing_volume = data["volume"].tail(26)
+    completed_sessions = data
+    if data.index[-1].date() == datetime.now(IST).date():
+        completed_sessions = data.iloc[:-1]
+    trailing_volume = completed_sessions["volume"].tail(26)
     if len(trailing_volume) < 26 or (trailing_volume <= 0).any():
         reasons.append("Nifty 50 volume is unavailable for a reliable distribution-day count.")
-    count = distribution_days(data)
+    count = distribution_days(completed_sessions)
     if count >= 5:
         reasons.append(f"{count} distribution days in the trailing 25 sessions (must be < 5).")
     return GateResult(1, "Nifty 50 regime", not reasons, tuple(reasons) or ("Regime checks passed.",))
