@@ -10,18 +10,23 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
-load_dotenv(Path(__file__).resolve().parent / ".env")
-
 from core.advisory import build_advisory
 from core.backtest import run_backtest
-from core.costs import estimate_delivery_costs, position_metrics
-from core.market_data import HistoryResult, load_daily_history, resolve_instrument_keys
-from core.portfolio import available_slots, load_slots_state, occupied_slots
+from core.costs import estimate_delivery_costs, minimum_target_for_rr, position_metrics
+from core.data_loader import (
+    HistoryResult,
+    load_daily_histories,
+    load_daily_history,
+    resolve_instrument_keys,
+)
+from core.gates import atr_series
 from core.scanner import scan_nifty100, send_telegram_alert
 from core.upstox_service import UpstoxAPIError, UpstoxService
 
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
 IST = ZoneInfo("Asia/Kolkata")
-STATE_PATH = Path(__file__).resolve().parent / "slots_state.json"
+DEFAULT_TRADE_CAPITAL = 5_000
 st.set_page_config(
     page_title="Swing Engine | Nifty 100",
     page_icon=":material/query_stats:",
@@ -52,6 +57,22 @@ def _load_history(
     return load_daily_history(symbol, instrument_key=instrument_key, years=years, upstox=service)
 
 
+@st.cache_data(ttl=900, max_entries=32)
+def _load_history_batch(
+    symbols: tuple[str, ...],
+    instrument_keys: tuple[str | None, ...],
+    years: int,
+    token: str,
+) -> tuple[dict[str, HistoryResult], dict[str, str]]:
+    service = UpstoxService(token) if token else None
+    return load_daily_histories(
+        symbols,
+        instrument_keys=dict(zip(symbols, instrument_keys)),
+        years=years,
+        upstox=service,
+    )
+
+
 @st.cache_data(ttl=86400, max_entries=2)
 def _load_instrument_map(token: str) -> dict[str, str]:
     if not token:
@@ -63,127 +84,149 @@ def _currency(value: float) -> str:
     return f"₹{value:,.2f}"
 
 
-def _render_portfolio(state: dict[str, object], slot_capital: float) -> None:
-    st.subheader("Delivery slots")
-    cards = st.columns(2)
-    for card, slot in zip(cards, state["slots"]):
-        with card.container(border=True, height="stretch"):
-            if slot.get("status") == "active":
-                st.markdown(f"**Slot {slot['slot']} · {slot['symbol']}**")
-                st.caption("Active cash-equity delivery position")
-                actual_quantity = int(slot["quantity"])
-                entry = float(slot["entry_price"])
-                stop = float(slot["trailing_stop"])
-                target = float(slot["target"])
-                sizing = position_metrics(slot_capital, entry, stop, target)
-                st.metric("Held shares", f"{actual_quantity}")
-                st.metric("Held cost", _currency(entry * actual_quantity))
-                st.caption(f"Entry {_currency(entry)} · trailing stop {_currency(stop)} · target {_currency(target)}")
-                st.caption(f"Active OCO GTT: `{slot['active_oco_gtt']}`")
-                st.caption(
-                    f"At selected slot capital: {sizing['quantity']} shares, "
-                    f"allocated {_currency(float(sizing['allocated_cash']))}; "
-                    f"estimated round-trip costs {_currency(float(sizing['target_costs']))}."
-                )
-                st.caption(
-                    f"Stop-loss risk {_currency(float(sizing['stop_loss_risk']))} · "
-                    f"net reward {_currency(float(sizing['net_reward']))} · "
-                    f"net R:R {float(sizing['net_reward_to_risk']):.2f}:1."
-                )
-                fee_details = estimate_delivery_costs(entry, target, int(sizing["quantity"]))
-                with st.expander(f"Estimated delivery charge breakdown · {_currency(fee_details.total)}"):
-                    st.table(
-                        {
-                            "Buy brokerage": _currency(fee_details.buy_brokerage),
-                            "Sell brokerage": _currency(fee_details.sell_brokerage),
-                            "STT (buy + sell)": _currency(fee_details.stt),
-                            "Stamp duty (buy)": _currency(fee_details.stamp_duty),
-                            "NSE transaction charges": _currency(fee_details.exchange_charges),
-                            "SEBI turnover charges": _currency(fee_details.sebi_charges),
-                            "GST": _currency(fee_details.gst),
-                            "CDSL DP debit (sell)": _currency(fee_details.cdsl_dp_debit),
-                        },
-                        border="horizontal",
-                        width="content",
-                        alt="Estimated buy, sell, tax, exchange, GST, and CDSL charges at the selected slot capital",
-                    )
-            else:
-                watch = slot.get("watchlist", {})
-                st.markdown(f"**Slot {slot['slot']} · cash**")
-                st.metric("Available capital", _currency(slot_capital))
-                st.caption(
-                    f"Watchlist: {watch.get('symbol', '—')} · structural floor "
-                    f"{_currency(float(watch.get('structural_floor', 0)))} · "
-                    f"reclaim trigger > {_currency(float(watch.get('reclaim_trigger', 0)))}."
-                )
-                st.caption("No position is held in this slot.")
+def _render_ticket_metrics(
+    *,
+    quantity: int,
+    allocated_cash: float,
+    stop: float,
+    trailing_gap: float,
+    target: float,
+    fees: float,
+    net_profit: float,
+    net_reward_to_risk: float,
+) -> None:
+    with st.grid("auto", min_column_width=145, gap="small"):
+        st.metric("Quantity", f"{quantity}")
+        st.metric("Allocated cash", _currency(allocated_cash))
+        st.metric("Initial stop-loss", _currency(stop))
+        st.metric("1.5× ATR(14) trail gap", _currency(trailing_gap))
+        st.metric("Target", _currency(target))
+        st.metric("Round-trip fees", _currency(fees))
+        st.metric("Net profit at target", _currency(net_profit))
+        st.metric("Net reward-to-risk", f"{net_reward_to_risk:.2f}:1")
 
 
-state = load_slots_state(STATE_PATH)
 st.title("Nifty 100 swing engine", icon=":material/query_stats:")
 st.caption(
-    "Deterministic four-gate · delivery-only cash equities · Upstox read-only · "
-    "No F&O, intraday, or order placement."
+    "Stateless four-gate scanner, backtester, and delivery order-ticket calculator. "
+    "Upstox read-only · no F&O, intraday, or order placement."
 )
 
-with st.sidebar:
-    st.subheader("Capital & sizing")
-    options = [
-        "₹25,000 · default",
-        "₹10,000",
-        "₹15,000",
-        "₹30,000",
-        "₹50,000",
-        "Custom…",
-    ]
-    choice = st.selectbox("Slot capital", options, index=0, key="slot_capital_choice")
-    if choice == "Custom…":
-        slot_capital = float(
-            st.number_input(
-                "Custom slot capital (₹)",
-                min_value=1_000,
-                max_value=1_000_000,
-                value=int(state["slot_capital"]),
-                step=1_000,
-                key="custom_slot_capital",
-            )
-        )
-    else:
-        slot_capital = float(choice.split("₹")[1].split(" ")[0].replace(",", ""))
-    total_capital = slot_capital * len(state["slots"])
-    st.metric("Total capital", _currency(total_capital))
-    st.caption("Sizing uses floor(slot capital ÷ entry price); existing held quantities are not changed.")
+trade_capital = float(
+    st.number_input(
+        "Trade Capital (₹)",
+        min_value=5_000,
+        max_value=100_000,
+        value=DEFAULT_TRADE_CAPITAL,
+        step=1_000,
+        key="trade_capital",
+    )
+)
+st.caption("Whole-share quantity is floor(trade capital ÷ entry price); sizing never places or locks an order.")
 
-free_slots = available_slots(state)
-with st.container(horizontal=True):
-    st.metric("Slots in use", f"{len(occupied_slots(state))} / {len(state['slots'])}")
-    st.metric("Available slots", f"{free_slots}")
-    st.metric("Session", datetime.now(IST).strftime("%d %b %Y · %I:%M %p IST"))
+with st.grid("auto", min_column_width=170, gap="small"):
+    st.metric("Trade capital", _currency(trade_capital))
+    st.metric("Scheduled scans", "3:05 PM · 4:00 PM IST")
+    st.metric("Current session", datetime.now(IST).strftime("%d %b · %I:%M %p IST"))
 
-overview_tab, scanner_tab, backtest_tab, upstox_tab = st.tabs(
-    ["Portfolio", "Scanner & advisory", "Backtester", "Upstox reader"],
+order_ticket_tab, scanner_tab, backtest_tab, upstox_tab = st.tabs(
+    ["Order ticket", "Scanner & advisory", "Backtester", "Upstox reader"],
     on_change="rerun",
 )
 
-if overview_tab.open:
-    with overview_tab:
-        _render_portfolio(state, slot_capital)
-        if free_slots == 0:
-            st.info("All slots are occupied; 0 daily checks needed. New entry alerts are suppressed.")
-        st.subheader("4-gate checklist")
-        st.dataframe(
-            pd.DataFrame(
-                [
-                    ("1", "Nifty 50 regime", "> 50-DMA; fewer than 5 distribution days in 25 sessions"),
-                    ("2", "Stage 2 trend", "Close > SMA(50) > SMA(150) > SMA(200), rising SMA(200), relative strength"),
-                    ("3", "Pullback / VCP", "Green close in upper range, quiet volume, higher swing low, within 6% of 50-DMA"),
-                    ("4", "Risk / costs", "2–7% stop, 1.5× ATR trail, ≥6.5% target, net R:R ≥2.5:1"),
-                ],
-                columns=["Gate", "Rule", "Hard requirements"],
-            ),
-            hide_index=True,
-            alt="Four hard eligibility rules applied before a delivery swing entry alert",
+if order_ticket_tab.open:
+    with order_ticket_tab:
+        st.subheader("Delivery order-ticket calculator")
+        st.caption(
+            "Uses the latest daily close unless you enter a reference price. "
+            "Initial stop is 4% below entry; the trailing stop follows at 1.5× ATR(14)."
         )
+        symbol_col, price_col = st.columns(2)
+        with symbol_col:
+            ticket_symbol = st.text_input("Nifty 100 symbol", value="BEL", max_chars=24, key="ticket_symbol")
+        with price_col:
+            entry_override = st.number_input(
+                "Entry price override (₹; 0 uses latest close)",
+                min_value=0.0,
+                value=0.0,
+                step=0.05,
+                format="%.2f",
+                key="ticket_entry_override",
+            )
+        if st.button("Calculate delivery ticket", type="primary", icon=":material/calculate:"):
+            normalized_symbol = ticket_symbol.strip().upper()
+            token = _upstox_token()
+            try:
+                try:
+                    instrument_map = _load_instrument_map(token) if token else {}
+                except UpstoxAPIError as exc:
+                    instrument_map = {}
+                    st.warning(f"Upstox instrument lookup failed; using Yahoo Finance: {exc}")
+                result = _load_history(
+                    normalized_symbol,
+                    instrument_map.get(normalized_symbol),
+                    1,
+                    token,
+                )
+                entry = float(entry_override) if entry_override > 0 else float(result.history["close"].iloc[-1])
+                atr14 = float(atr_series(result.history).iloc[-1])
+                if atr14 <= 0:
+                    raise ValueError("ATR(14) must be positive to calculate a trailing gap.")
+                stop = entry * 0.96
+                target = max(entry * 1.065, minimum_target_for_rr(trade_capital, entry, stop))
+                metrics = position_metrics(trade_capital, entry, stop, target)
+                quantity = int(metrics["quantity"])
+                if quantity <= 0:
+                    st.error("Trade capital is too small to buy one whole share at this entry price.")
+                else:
+                    fees = estimate_delivery_costs(entry, target, quantity)
+                    st.caption(
+                        f"{normalized_symbol} · entry reference {_currency(entry)} · "
+                        f"daily history: {result.source} · latest bar {result.history.index[-1].date()}."
+                    )
+                    _render_ticket_metrics(
+                        quantity=quantity,
+                        allocated_cash=float(metrics["allocated_cash"]),
+                        stop=stop,
+                        trailing_gap=1.5 * atr14,
+                        target=target,
+                        fees=fees.total,
+                        net_profit=float(metrics["net_reward"]),
+                        net_reward_to_risk=float(metrics["net_reward_to_risk"]),
+                    )
+                    st.caption(
+                        f"Estimated stop-loss risk: {_currency(float(metrics['stop_loss_risk']))}. "
+                        "Review the live quote and fees before placing any order manually."
+                    )
+                    with st.expander(f"Delivery charge breakdown · {_currency(fees.total)}"):
+                        st.table(
+                            {
+                                "Buy brokerage": _currency(fees.buy_brokerage),
+                                "Sell brokerage": _currency(fees.sell_brokerage),
+                                "STT (buy + sell)": _currency(fees.stt),
+                                "Stamp duty (buy)": _currency(fees.stamp_duty),
+                                "NSE transaction charges": _currency(fees.exchange_charges),
+                                "SEBI turnover charges": _currency(fees.sebi_charges),
+                                "GST": _currency(fees.gst),
+                                "CDSL DP debit (sell)": _currency(fees.cdsl_dp_debit),
+                            },
+                            alt="Estimated round-trip delivery charges for this order ticket",
+                        )
+            except (ValueError, RuntimeError, UpstoxAPIError) as exc:
+                st.error(f"Order ticket could not be calculated: {exc}")
+
+        st.subheader("4-gate checklist")
+        gates = [
+            ("Gate 1 · Nifty 50 regime", "Close above 50-DMA; fewer than five distribution days in 25 sessions."),
+            ("Gate 2 · Stage 2 trend", "Close > SMA(50) > SMA(150) > SMA(200), rising SMA(200), relative strength."),
+            ("Gate 3 · Pullback / VCP", "Green close in upper range, quiet volume, higher swing low, near 50-DMA."),
+            ("Gate 4 · Risk / fees", "2–7% stop, 1.5× ATR trail, ≥6.5% target, net R:R ≥2.5:1."),
+        ]
+        with st.grid("auto", min_column_width=220, gap="small"):
+            for name, description in gates:
+                with st.container(border=True):
+                    st.markdown(f"**{name}**")
+                    st.caption(description)
         st.warning(
             "Research and alerting only—not investment advice. Historical results and fee estimates "
             "do not guarantee future outcomes. Review live quotes, exchange charges, liquidity, and "
@@ -193,46 +236,56 @@ if overview_tab.open:
 if scanner_tab.open:
     with scanner_tab:
         st.subheader("Nifty 100 scan")
-        if free_slots == 0:
-            st.info("All slots are occupied; 0 daily checks needed. The scan is disabled and no new entry alerts will be generated.")
+        now = datetime.now(IST)
+        live_window = clock_time(15, 0) <= now.time() <= clock_time(15, 25)
+        scan_mode = "live" if live_window else "eod" if now.time() >= clock_time(15, 30) else None
+        if scan_mode is None:
+            st.info("Manual scans are available from 3:00–3:25 PM IST or after 3:30 PM IST.")
+        elif scan_mode == "eod":
+            st.caption("End-of-day mode checks today's completed daily candles.")
         else:
-            token = _upstox_token()
-            if not token:
-                st.info("No Upstox token is configured locally; daily candles will use Yahoo Finance automatically.")
-            send_alerts = st.checkbox("Send passed candidates to Telegram", value=False)
-            in_confirmation_window = clock_time(15, 0) <= datetime.now(IST).time() <= clock_time(15, 25)
-            if not in_confirmation_window:
-                st.info("The hard Gate 3 confirmation window is 3:00–3:25 PM IST. New entry scans are disabled outside that window.")
-            if st.button(
-                "Run four-gate scan",
-                type="primary",
-                icon=":material/search:",
-                disabled=not in_confirmation_window,
-            ):
-                try:
-                    with st.spinner("Loading Nifty 100 and daily candles from available data sources…"):
-                        candidates, failures = scan_nifty100(
-                            state,
-                            UpstoxService(token) if token else None,
-                            confirmed_at=datetime.now(IST),
-                        )
-                    if failures:
-                        st.warning(f"{len(failures)} symbols could not be checked. See the details below.")
-                        with st.expander("Scan warnings"):
-                            for failure in failures:
-                                st.write(failure)
-                    if not candidates:
-                        st.info("No symbol passed all four hard gates at this confirmation time.")
-                    for candidate in candidates:
+            st.caption("Live mode refreshes the current daily bars with Upstox quotes when available.")
+            if not _upstox_token():
+                st.warning("No Upstox token is configured; live quote confirmation is unavailable.")
+        send_alerts = st.checkbox("Send passed candidates to Telegram", value=False)
+        if st.button(
+            "Run four-gate scan",
+            type="primary",
+            icon=":material/search:",
+            disabled=scan_mode is None,
+        ):
+            try:
+                token = _upstox_token()
+                with st.spinner("Loading the Nifty 100 daily candles in batches…"):
+                    candidates, failures = scan_nifty100(
+                        UpstoxService(token) if token else None,
+                        trade_capital=trade_capital,
+                        confirmed_at=now,
+                        mode=scan_mode,
+                    )
+                if failures:
+                    st.warning(f"{len(failures)} symbols could not be checked. See the details below.")
+                    with st.expander("Scan warnings"):
+                        for failure in failures:
+                            st.write(failure)
+                if not candidates:
+                    st.info("No symbol passed all four hard gates in this scan.")
+                for candidate in candidates:
+                    with st.container(border=True):
+                        st.subheader(f"{candidate['symbol']} · {candidate['confirmation_mode']} setup")
                         st.caption(
-                            f"OHLCV source for {candidate['symbol']}: {candidate['data_source']} · "
-                            f"Nifty 50 source: {candidate['market_data_source']}."
+                            f"Equity history: {candidate['data_source']} · "
+                            f"Nifty 50: {candidate['market_data_source']}."
                         )
-                        st.success(
-                            f"{candidate['symbol']} passed all hard gates · "
-                            f"entry reference {_currency(candidate['entry_price'])} · "
-                            f"stop {_currency(candidate['stop_price'])} · "
-                            f"fee-adjusted target hurdle {_currency(candidate['target_price'])}."
+                        _render_ticket_metrics(
+                            quantity=candidate["quantity"],
+                            allocated_cash=candidate["allocated_cash"],
+                            stop=candidate["stop_price"],
+                            trailing_gap=candidate["trailing_gap"],
+                            target=candidate["target_price"],
+                            fees=candidate["estimated_costs"],
+                            net_profit=candidate["net_profit_at_target"],
+                            net_reward_to_risk=candidate["net_reward_to_risk"],
                         )
                         advisory = build_advisory(candidate["history"], candidate["symbol"])
                         st.metric(
@@ -253,14 +306,17 @@ if scanner_tab.open:
                                 alt=f"Recent news headlines about {candidate['symbol']}",
                             )
                         if send_alerts:
-                            telegram_token = _secret("TELEGRAM_BOT_TOKEN")
-                            telegram_chat_id = _secret("TELEGRAM_CHAT_ID")
                             try:
-                                send_telegram_alert(candidate, token=telegram_token, chat_id=telegram_chat_id)
+                                send_telegram_alert(
+                                    candidate,
+                                    token=_secret("TELEGRAM_BOT_TOKEN"),
+                                    chat_id=_secret("TELEGRAM_CHAT_ID"),
+                                )
+                                st.success("Telegram review ticket sent.")
                             except (ValueError, RuntimeError) as exc:
                                 st.error(str(exc))
-                except (ValueError, RuntimeError, UpstoxAPIError) as exc:
-                    st.error(f"Scan failed: {exc}")
+            except (ValueError, RuntimeError, UpstoxAPIError) as exc:
+                st.error(f"Scan failed: {exc}")
 
         st.subheader("Standalone advisory")
         symbol = st.text_input("NSE symbol for advisory", value="BEL", max_chars=24)
@@ -294,28 +350,23 @@ if scanner_tab.open:
 if backtest_tab.open:
     with backtest_tab:
         st.subheader("Cost-adjusted daily OHLCV backtest")
-        st.caption("Daily OHLCV downloads automatically. Entry is at the next session open; no intraday or F&O data is used.")
+        st.caption(
+            "Daily OHLCV downloads automatically in a Yahoo Finance batch with Upstox recent-candle overlays. "
+            "One trade uses the Trade Capital amount above."
+        )
         symbol_col, period_col = st.columns(2)
         with symbol_col:
             backtest_symbol = st.text_input("Nifty 100 equity symbol", value="BEL", max_chars=24, key="backtest_symbol")
         with period_col:
             history_years = st.selectbox("Daily history", [3, 5, 10], index=1, format_func=lambda value: f"{value} years")
-        capital_col, slots_col, slip_col = st.columns(3)
-        with capital_col:
-            backtest_capital = st.number_input(
-                "Capital per slot (₹)", min_value=1_000, max_value=1_000_000,
-                value=int(slot_capital), step=1_000, key="backtest_capital",
-            )
-        with slots_col:
-            backtest_slots = st.number_input(
-                "Delivery slots", min_value=1, max_value=10, value=2, step=1,
-                key="backtest_slots",
-            )
-        with slip_col:
-            slippage_bps = st.number_input(
-                "Slippage (basis points per fill)", min_value=0, max_value=100,
-                value=5, step=1, key="backtest_slippage",
-            )
+        slippage_bps = st.number_input(
+            "Slippage (basis points per fill)",
+            min_value=0,
+            max_value=100,
+            value=5,
+            step=1,
+            key="backtest_slippage",
+        )
         if st.button("Fetch candles & run backtest", type="primary", icon=":material/play_arrow:"):
             token = _upstox_token()
             normalized_symbol = backtest_symbol.strip().upper()
@@ -325,18 +376,25 @@ if backtest_tab.open:
                 except UpstoxAPIError as exc:
                     instrument_map = {}
                     st.warning(f"Upstox instrument lookup failed; using Yahoo Finance: {exc}")
-                stock_result = _load_history(
-                    normalized_symbol,
-                    instrument_map.get(normalized_symbol),
+                history_results, history_failures = _load_history_batch(
+                    (normalized_symbol, "^NSEI"),
+                    (instrument_map.get(normalized_symbol), "NSE_INDEX|Nifty 50"),
                     int(history_years),
                     token,
                 )
-                market_result = _load_history("^NSEI", "NSE_INDEX|Nifty 50", int(history_years), token)
+                missing = [
+                    f"{symbol}: {history_failures.get(symbol, 'no daily history returned')}"
+                    for symbol in (normalized_symbol, "^NSEI")
+                    if symbol not in history_results
+                ]
+                if missing:
+                    raise RuntimeError("; ".join(missing))
+                stock_result = history_results[normalized_symbol]
+                market_result = history_results["^NSEI"]
                 result = run_backtest(
                     stock_result.history,
                     market_result.history,
-                    slot_capital=float(backtest_capital),
-                    slots=int(backtest_slots),
+                    trade_capital=trade_capital,
                     slippage_bps=float(slippage_bps),
                 )
                 st.caption(
@@ -344,7 +402,7 @@ if backtest_tab.open:
                     f"{len(stock_result.history):,} / {len(market_result.history):,} daily sessions."
                 )
                 metrics = result.summary()
-                with st.container(horizontal=True):
+                with st.grid("auto", min_column_width=130, gap="small"):
                     st.metric("Net P&L", _currency(float(metrics["net_pnl"])))
                     st.metric("Win rate", f"{float(metrics['win_rate']):.1%}")
                     factor = float(metrics["profit_factor"])

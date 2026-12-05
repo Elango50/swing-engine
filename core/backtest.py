@@ -30,7 +30,7 @@ class BacktestResult:
         }
 
 
-def _signals(stock: pd.DataFrame, market: pd.DataFrame, slot_capital: float) -> tuple[pd.Series, pd.Series]:
+def _signals(stock: pd.DataFrame, market: pd.DataFrame, trade_capital: float) -> tuple[pd.Series, pd.Series]:
     close = stock["close"]
     sma50 = ta.sma(close, length=50)
     sma150 = ta.sma(close, length=150)
@@ -75,7 +75,7 @@ def _signals(stock: pd.DataFrame, market: pd.DataFrame, slot_capital: float) -> 
     proposed_stop = close * 0.96
     hurdle_target = pd.Series(
         [
-            max(price * 1.065, minimum_target_for_rr(slot_capital, price, price * 0.96))
+            max(price * 1.065, minimum_target_for_rr(trade_capital, price, price * 0.96))
             for price in close
         ],
         index=close.index,
@@ -93,37 +93,36 @@ def run_backtest(
     stock_history: pd.DataFrame,
     nifty50_history: pd.DataFrame,
     *,
-    slot_capital: float = 25_000,
-    slots: int = 2,
+    trade_capital: float = 5_000,
     slippage_bps: float = 5,
     stop_loss_pct: float = 0.04,
 ) -> BacktestResult:
     """Enter on next-session open after a signal; stops/targets use later OHLC bars."""
-    if slot_capital <= 0 or slots <= 0:
-        raise ValueError("slot_capital and slots must be positive.")
+    if trade_capital <= 0:
+        raise ValueError("trade_capital must be positive.")
     if not 0.02 <= stop_loss_pct <= 0.07:
         raise ValueError("stop_loss_pct must be between 2% and 7%.")
     if slippage_bps < 0:
         raise ValueError("slippage_bps cannot be negative.")
     stock = normalize_ohlcv(stock_history)
     market = normalize_ohlcv(nifty50_history)
-    signal, atr14 = _signals(stock, market, slot_capital)
+    signal, atr14 = _signals(stock, market, trade_capital)
     slippage = slippage_bps / 10_000
     positions: list[dict[str, object]] = []
     completed: list[dict[str, object]] = []
-    daily_equity: list[tuple[pd.Timestamp, float]] = []
+    initial_equity = trade_capital
+    daily_equity: list[tuple[pd.Timestamp, float]] = [(stock.index[0], initial_equity)]
     realized_pnl = 0.0
-    initial_equity = slot_capital * slots
 
     for index in range(1, len(stock)):
         day = stock.iloc[index]
         day_date = stock.index[index]
-        if bool(signal.iloc[index - 1]) and len(positions) < slots:
+        if bool(signal.iloc[index - 1]) and not positions:
             fill = float(day["open"]) * (1 + slippage)
-            quantity = int(slot_capital // fill)
+            quantity = int(trade_capital // fill)
             if quantity > 0:
                 stop = fill * (1 - stop_loss_pct)
-                min_target = minimum_target_for_rr(slot_capital, fill, stop)
+                min_target = minimum_target_for_rr(trade_capital, fill, stop)
                 target = max(fill * 1.065, min_target)
                 positions.append(
                     {

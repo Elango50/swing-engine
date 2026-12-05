@@ -1,21 +1,20 @@
 """Nifty 100 read-only scan and Telegram notification helpers."""
 
 from datetime import datetime, time
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import requests
 
-from core.costs import minimum_target_for_rr
-from core.gates import evaluate_gates, evaluate_market_regime
-from core.market_data import (
+from core.costs import estimate_delivery_costs, minimum_target_for_rr, position_metrics
+from core.gates import atr_series, evaluate_gates, evaluate_market_regime
+from core.data_loader import (
     HistoryResult,
     apply_live_quote,
     fetch_nifty100_symbols,
-    load_daily_history,
+    load_daily_histories,
     resolve_instrument_keys,
 )
-from core.portfolio import available_slots
 from core.upstox_service import UpstoxAPIError, UpstoxService
 
 NIFTY50_KEY = "NSE_INDEX|Nifty 50"
@@ -24,18 +23,32 @@ IST = ZoneInfo("Asia/Kolkata")
 
 
 def scan_nifty100(
-    state: dict[str, Any],
     service: UpstoxService | None = None,
     *,
+    trade_capital: float = 5_000,
     confirmed_at: datetime | None = None,
+    mode: Literal["live", "eod"] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Scan only when a cash slot is free and the market-regime gate is open."""
-    capacity = available_slots(state)
-    if capacity == 0:
-        return [], []
+    """Scan the full universe without position state and return every qualifying ticket."""
+    if trade_capital <= 0:
+        raise ValueError("trade_capital must be positive.")
+    confirmation = confirmed_at or datetime.now(IST)
+    if confirmation.tzinfo is None:
+        confirmation = confirmation.replace(tzinfo=IST)
+    local_confirmation = confirmation.astimezone(IST)
+    live_window = time(15, 0) <= local_confirmation.time() <= time(15, 25)
+    if mode is None:
+        if live_window:
+            mode = "live"
+        elif local_confirmation.time() >= time(15, 30):
+            mode = "eod"
+        else:
+            raise ValueError("Scans are supported from 3:00–3:25 PM IST or after 3:30 PM IST.")
+    if mode == "live" and not live_window:
+        raise ValueError("Live scans require the 3:00–3:25 PM IST confirmation window.")
+    if mode == "eod" and local_confirmation.time() < time(15, 30):
+        raise ValueError("End-of-day scans require a confirmation time at or after 3:30 PM IST.")
 
-    index = load_daily_history(NIFTY100_SYMBOL, instrument_key=NIFTY50_KEY, years=2, upstox=service)
-    nifty_history = index.history
     symbols = fetch_nifty100_symbols()
     try:
         mapping = resolve_instrument_keys(service)
@@ -44,30 +57,47 @@ def scan_nifty100(
         failures = [f"Upstox instrument map unavailable; Yahoo Finance fallback will be used: {exc}"]
     else:
         failures = []
-    histories: dict[str, tuple[Any, str | None] | None] = {}
+    instrument_keys = {symbol: key for symbol, key in mapping.items()}
+    instrument_keys[NIFTY100_SYMBOL] = NIFTY50_KEY
+    histories, history_failures = load_daily_histories(
+        [NIFTY100_SYMBOL, *symbols],
+        instrument_keys=instrument_keys,
+        years=2,
+        upstox=service,
+    )
+    index = histories.get(NIFTY100_SYMBOL)
+    if index is None:
+        reason = history_failures.get(NIFTY100_SYMBOL, "No Nifty 50 daily history returned.")
+        return [], failures + [f"Nifty 50: {reason}"]
+    nifty_history = index.history
     for symbol in symbols:
-        instrument_key = mapping.get(symbol)
-        try:
-            result = load_daily_history(symbol, instrument_key=instrument_key, years=2, upstox=service)
-        except (ValueError, RuntimeError) as exc:
-            failures.append(f"{symbol}: {exc}")
-            continue
-        histories[symbol] = (result, instrument_key)
+        if symbol in history_failures:
+            failures.append(f"{symbol}: {history_failures[symbol]}")
 
-    confirmation = confirmed_at or datetime.now(IST)
-    if confirmation.tzinfo is None:
-        confirmation = confirmation.replace(tzinfo=IST)
-    local_confirmation = confirmation.astimezone(IST)
+    if mode == "eod" and index.history.index[-1].date() != local_confirmation.date():
+        return [], failures + ["Nifty 50 has no completed daily candle for the current IST session."]
+
+    histories_by_symbol: dict[str, tuple[HistoryResult, str | None] | None] = {
+        symbol: (histories[symbol], mapping.get(symbol))
+        for symbol in symbols
+        if symbol in histories
+    }
+    if mode == "eod":
+        for symbol, position in list(histories_by_symbol.items()):
+            if position is not None and position[0].history.index[-1].date() != local_confirmation.date():
+                failures.append(f"{symbol}: no completed daily candle for the current IST session.")
+                histories_by_symbol[symbol] = None
+
     quotes_applied = False
     gate_confirmation = confirmation
-    if service is not None and mapping and time(15, 0) <= local_confirmation.time() <= time(15, 25):
+    if mode == "live" and service is not None and mapping:
         quote_confirmation = datetime.now(IST)
         if not time(15, 0) <= quote_confirmation.time() <= time(15, 25):
             raise ValueError("The scan completed data loading outside the live 3:00–3:25 PM IST confirmation window.")
         quote_keys = [NIFTY50_KEY] + [
-            instrument_key
-            for _, instrument_key in histories.values()
-            if instrument_key is not None
+            position[1]
+            for position in histories_by_symbol.values()
+            if position is not None and position[1] is not None
         ]
         quotes = service.quotes(quote_keys)
         quote_confirmation = datetime.now(IST)
@@ -82,7 +112,7 @@ def scan_nifty100(
         if index_quote is None:
             raise UpstoxAPIError("Upstox returned no current-session Nifty 50 quote for Gate 1 confirmation.")
         nifty_history = apply_live_quote(nifty_history, index_quote, observed_at=quote_confirmation)
-        for symbol, position in histories.items():
+        for symbol, position in histories_by_symbol.items():
             if position is None:
                 continue
             result, instrument_key = position
@@ -91,28 +121,28 @@ def scan_nifty100(
             quote = quote_by_instrument.get(instrument_key)
             if quote is None:
                 failures.append(f"{symbol}: no Upstox full-market quote returned for confirmation.")
-                histories[symbol] = None
+                histories_by_symbol[symbol] = None
                 continue
             try:
                 updated_history = apply_live_quote(result.history, quote, observed_at=quote_confirmation)
             except ValueError as exc:
                 failures.append(f"{symbol}: live quote rejected: {exc}")
-                histories[symbol] = None
+                histories_by_symbol[symbol] = None
                 continue
-            histories[symbol] = (
+            histories_by_symbol[symbol] = (
                 HistoryResult(updated_history, f"{result.source} + live Upstox quote"),
                 instrument_key,
             )
         quotes_applied = True
         gate_confirmation = quote_confirmation
 
-    regime = evaluate_market_regime(nifty_history)
+    include_current_session = mode == "eod"
+    regime = evaluate_market_regime(nifty_history, include_current_session=include_current_session)
     if not regime.passed:
         return [], failures + [f"Global Gate 1 closed using {index.source}: {'; '.join(regime.reasons)}"]
 
     candidates: list[dict[str, Any]] = []
-    slot_capital = float(state["slot_capital"])
-    for symbol, position in histories.items():
+    for symbol, position in histories_by_symbol.items():
         if position is None:
             continue
         result, instrument_key = position
@@ -120,7 +150,11 @@ def scan_nifty100(
         try:
             entry = float(history["close"].iloc[-1])
             stop = entry * 0.96
-            target = minimum_target_for_rr(slot_capital, entry, stop)
+            target = max(entry * 1.065, minimum_target_for_rr(trade_capital, entry, stop))
+            metrics = position_metrics(trade_capital, entry, stop, target)
+            atr14 = float(atr_series(history).iloc[-1])
+            if atr14 <= 0:
+                raise ValueError("ATR(14) must be positive to calculate the trailing gap.")
             gates = evaluate_gates(
                 history,
                 nifty_history,
@@ -128,7 +162,9 @@ def scan_nifty100(
                 stop_price=stop,
                 target_price=target,
                 confirmed_at=gate_confirmation,
-                slot_capital=slot_capital,
+                require_confirmation_window=mode == "live",
+                include_current_session=include_current_session,
+                trade_capital=trade_capital,
             )
         except (ValueError, RuntimeError) as exc:
             failures.append(f"{symbol}: {exc}")
@@ -141,13 +177,23 @@ def scan_nifty100(
                     "entry_price": entry,
                     "stop_price": stop,
                     "target_price": target,
+                    "trade_capital": trade_capital,
+                    "quantity": int(metrics["quantity"]),
+                    "allocated_cash": float(metrics["allocated_cash"]),
+                    "trailing_gap": 1.5 * atr14,
+                    "estimated_costs": estimate_delivery_costs(entry, target, int(metrics["quantity"])).total,
+                    "net_profit_at_target": float(metrics["net_reward"]),
+                    "net_reward_to_risk": float(metrics["net_reward_to_risk"]),
+                    "confirmation_mode": mode,
                     "gates": gates,
                     "history": history,
                     "data_source": result.source,
-                    "market_data_source": f"{index.source} + live Upstox quote" if quotes_applied else index.source,
+                    "market_data_source": (
+                        f"{index.source} + live Upstox quote" if quotes_applied else index.source
+                    ),
                 }
             )
-    return candidates[:capacity], failures
+    return candidates, failures
 
 
 def send_telegram_alert(candidate: dict[str, Any], *, token: str, chat_id: str, timeout: float = 10.0) -> None:
@@ -155,8 +201,14 @@ def send_telegram_alert(candidate: dict[str, Any], *, token: str, chat_id: str, 
         raise ValueError("Both TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are required to send alerts.")
     text = (
         f"4-Gate Nifty 100 delivery setup: {candidate['symbol']}\n"
-        f"Entry reference ₹{candidate['entry_price']:.2f} | "
-        f"Stop ₹{candidate['stop_price']:.2f} | Target hurdle ₹{candidate['target_price']:.2f}\n"
+        f"Trade capital ₹{candidate['trade_capital']:.2f} | "
+        f"Qty {candidate['quantity']} | Entry ₹{candidate['entry_price']:.2f}\n"
+        f"Initial SL ₹{candidate['stop_price']:.2f} | "
+        f"1.5× ATR trailing gap ₹{candidate['trailing_gap']:.2f} | "
+        f"Target ₹{candidate['target_price']:.2f}\n"
+        f"Est. round-trip fees ₹{candidate['estimated_costs']:.2f} | "
+        f"Net profit at target ₹{candidate['net_profit_at_target']:.2f} | "
+        f"Net R:R {candidate['net_reward_to_risk']:.2f}:1\n"
         "All four deterministic gates passed. Advisory only; no order was placed."
     )
     try:

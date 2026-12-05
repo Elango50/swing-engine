@@ -5,6 +5,15 @@ on:
     - cron: "35 9 * * 1-5"
     - cron: "30 10 * * 1-5"
   workflow_dispatch:
+    inputs:
+      scan_mode:
+        description: Confirmation mode for a manual scan
+        required: true
+        type: choice
+        options:
+          - eod
+          - live
+        default: eod
 
 permissions:
   contents: read
@@ -13,6 +22,13 @@ jobs:
   scan:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      SWING_SCAN_MODE: ${{ inputs.scan_mode || '' }}
+      SWING_SCHEDULED_CRON: ${{ github.event.schedule }}
+      UPSTOX_ANALYTICS_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
+      UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -25,10 +41,5 @@ jobs:
         run: python -m pip install -r requirements.txt
       - name: Run unit tests
         run: python -m pytest -q
-      - name: Run read-only strategy scan
-        env:
-          UPSTOX_ANALYTICS_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
-          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      - name: Run scheduled or manually dispatched review scan
         run: python run_cloud_scan.py

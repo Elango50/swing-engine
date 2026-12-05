@@ -7,10 +7,12 @@ import pytest
 import requests
 from unittest.mock import patch
 
-from core.market_data import (
+from core.data_loader import (
     apply_live_quote,
     fetch_yahoo_history,
+    fetch_yahoo_history_batch,
     load_daily_history,
+    load_daily_histories,
     yahoo_ticker,
 )
 from core.upstox_service import UpstoxAPIError
@@ -44,9 +46,10 @@ def test_upstox_recent_history_is_primary_without_extra_yahoo_call() -> None:
     class FakeUpstox:
         def historical_candles(self, instrument_key: str, **kwargs: object) -> pd.DataFrame:
             assert instrument_key == "NSE_EQ|BEL"
+            assert {"from_date", "to_date"}.issubset(kwargs)
             return expected
 
-    with patch("core.market_data.fetch_yahoo_history") as yahoo:
+    with patch("core.data_loader.fetch_yahoo_history_batch") as yahoo:
         result = load_daily_history("BEL", instrument_key="NSE_EQ|BEL", upstox=FakeUpstox())
 
     assert result.source == "Upstox Historical Candle V3"
@@ -61,32 +64,34 @@ def test_yahoo_is_used_when_upstox_request_fails() -> None:
         def historical_candles(self, instrument_key: str, **kwargs: object) -> pd.DataFrame:
             raise UpstoxAPIError("request unavailable")
 
-    with patch("core.market_data.fetch_yahoo_history", return_value=expected) as yahoo:
+    with patch("core.data_loader.fetch_yahoo_history_batch", return_value={"BEL": expected}) as yahoo:
         result = load_daily_history("BEL", instrument_key="NSE_EQ|BEL", upstox=FakeUpstox())
 
     assert result.history.equals(expected)
     assert "Yahoo Finance" in result.source
     assert "Upstox unavailable" in result.source
-    yahoo.assert_called_once_with("BEL", years=1, timeout=20)
+    yahoo.assert_called_once_with(["BEL"], years=1, timeout=20)
 
 
 def test_multiyear_history_merges_upstox_recent_candles_over_yahoo() -> None:
     yahoo_history = _bars(500)
     upstox_history = yahoo_history.tail(300).copy()
-    upstox_history.iloc[-1, upstox_history.columns.get_loc("close")] += 1
-    upstox_history.iloc[-1, upstox_history.columns.get_loc("high")] += 1
+    upstox_history.iloc[-1, upstox_history.columns.get_loc("close")] += 1.0
+    upstox_history.iloc[-1, upstox_history.columns.get_loc("high")] += 1.0
 
     class FakeUpstox:
         def historical_candles(self, instrument_key: str, **kwargs: object) -> pd.DataFrame:
+            assert instrument_key == "NSE_EQ|BEL"
+            assert {"from_date", "to_date"}.issubset(kwargs)
             return upstox_history
 
-    with patch("core.market_data.fetch_yahoo_history", return_value=yahoo_history) as yahoo:
+    with patch("core.data_loader.fetch_yahoo_history_batch", return_value={"BEL": yahoo_history}) as yahoo:
         result = load_daily_history("BEL", instrument_key="NSE_EQ|BEL", years=5, upstox=FakeUpstox())
 
     assert len(result.history) == len(yahoo_history)
     assert result.history.iloc[-1]["close"] == upstox_history.iloc[-1]["close"]
     assert "Upstox preferred" in result.source
-    yahoo.assert_called_once_with("BEL", years=5, timeout=20)
+    yahoo.assert_called_once_with(["BEL"], years=5, timeout=20)
 
 
 def test_multiyear_merge_fills_missing_upstox_volume_from_yahoo() -> None:
@@ -96,20 +101,53 @@ def test_multiyear_merge_fills_missing_upstox_volume_from_yahoo() -> None:
 
     class FakeUpstox:
         def historical_candles(self, instrument_key: str, **kwargs: object) -> pd.DataFrame:
+            assert instrument_key == "NSE_EQ|BEL"
+            assert {"from_date", "to_date"}.issubset(kwargs)
             return upstox_history
 
-    with patch("core.market_data.fetch_yahoo_history", return_value=yahoo_history):
+    with patch("core.data_loader.fetch_yahoo_history_batch", return_value={"BEL": yahoo_history}):
         result = load_daily_history("BEL", instrument_key="NSE_EQ|BEL", years=5, upstox=FakeUpstox())
 
     pd.testing.assert_series_equal(result.history["volume"], yahoo_history["volume"], check_freq=False)
 
 
+def test_yahoo_history_uses_one_multi_ticker_download() -> None:
+    history = _bars(30).rename(columns=str.title)
+    tickers = ["BEL.NS", "^NSEI"]
+    batch = pd.concat(
+        {ticker: history for ticker in tickers},
+        axis=1,
+    )
+    with patch("core.data_loader.yf.download", return_value=batch) as download:
+        results = fetch_yahoo_history_batch(["BEL", "^NSEI"], years=5)
+
+    assert set(results) == {"BEL", "^NSEI"}
+    assert len(results["BEL"]) == 30
+    assert len(results["^NSEI"]) == 30
+    download.assert_called_once()
+    assert download.call_args.kwargs["tickers"] == tickers
+    assert download.call_args.kwargs["group_by"] == "ticker"
+
+
+def test_daily_history_loader_batches_equity_and_benchmark_fallback() -> None:
+    history = _bars(500)
+    with patch(
+        "core.data_loader.fetch_yahoo_history_batch",
+        return_value={"BEL": history, "^NSEI": history},
+    ) as batch:
+        results, failures = load_daily_histories(["BEL", "^NSEI"], years=5)
+
+    assert not failures
+    assert set(results) == {"BEL", "^NSEI"}
+    batch.assert_called_once_with(["BEL", "^NSEI"], years=5, timeout=20)
+
+
 def test_yahoo_network_errors_are_reported_without_hiding_source() -> None:
     with patch(
-        "core.market_data.yf.Ticker",
+        "core.data_loader.yf.download",
         side_effect=requests.ConnectionError("network unavailable"),
     ):
-        with pytest.raises(RuntimeError, match="Yahoo Finance could not load daily history for BEL.NS"):
+        with pytest.raises(RuntimeError, match="Yahoo Finance could not load daily history for the requested batch"):
             fetch_yahoo_history("BEL", years=5)
 
 

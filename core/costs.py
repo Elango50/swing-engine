@@ -10,7 +10,7 @@ STAMP_DUTY_RATE = 0.00015
 NSE_TRANSACTION_RATE = 0.0000307
 SEBI_TURNOVER_RATE = 0.000001
 GST_RATE = 0.18
-CDSL_DP_DEBIT = 20.0
+CDSL_DP_DEBIT = 18.59
 
 
 @dataclass(frozen=True)
@@ -59,16 +59,16 @@ def estimate_delivery_costs(entry_price: float, exit_price: float, quantity: int
 
 
 def position_metrics(
-    slot_capital: float,
+    trade_capital: float,
     entry_price: float,
     stop_price: float,
     target_price: float,
 ) -> dict[str, float | int]:
     """Return rounded-share allocation, estimated charges, risk and net reward/risk."""
-    if slot_capital < 0 or entry_price <= 0 or stop_price <= 0 or target_price <= 0:
+    if trade_capital < 0 or entry_price <= 0 or stop_price <= 0 or target_price <= 0:
         raise ValueError("Capital and prices must be positive (capital may be zero).")
 
-    quantity = floor(slot_capital / entry_price)
+    quantity = floor(trade_capital / entry_price)
     allocated_cash = quantity * entry_price
     stop_costs = estimate_delivery_costs(entry_price, stop_price, quantity)
     target_costs = estimate_delivery_costs(entry_price, target_price, quantity)
@@ -77,7 +77,7 @@ def position_metrics(
     return {
         "quantity": quantity,
         "allocated_cash": allocated_cash,
-        "unallocated_cash": slot_capital - allocated_cash,
+        "unallocated_cash": trade_capital - allocated_cash,
         "stop_costs": stop_costs.total,
         "target_costs": target_costs.total,
         "stop_loss_risk": risk,
@@ -87,7 +87,7 @@ def position_metrics(
 
 
 def minimum_target_for_rr(
-    slot_capital: float,
+    trade_capital: float,
     entry_price: float,
     stop_price: float,
     minimum_rr: float = 2.5,
@@ -96,7 +96,7 @@ def minimum_target_for_rr(
     low, high = entry_price, entry_price * 4
     for _ in range(60):
         middle = (low + high) / 2
-        metrics = position_metrics(slot_capital, entry_price, stop_price, middle)
+        metrics = position_metrics(trade_capital, entry_price, stop_price, middle)
         if metrics["net_reward_to_risk"] >= minimum_rr:
             high = middle
         else:

@@ -49,7 +49,11 @@ def distribution_days(index_history: pd.DataFrame, lookback: int = 25) -> int:
     return int((down & higher_volume).tail(lookback).sum())
 
 
-def evaluate_market_regime(index_history: pd.DataFrame) -> GateResult:
+def evaluate_market_regime(
+    index_history: pd.DataFrame,
+    *,
+    include_current_session: bool = False,
+) -> GateResult:
     """Evaluate the Nifty 50 gate, failing closed when distribution volume is missing."""
     data = normalize_ohlcv(index_history)
     sma50 = ta.sma(data["close"], length=50)
@@ -57,7 +61,7 @@ def evaluate_market_regime(index_history: pd.DataFrame) -> GateResult:
     if sma50 is None or pd.isna(sma50.iloc[-1]) or float(data["close"].iloc[-1]) <= float(sma50.iloc[-1]):
         reasons.append("Nifty 50 is not above its 50-DMA.")
     completed_sessions = data
-    if data.index[-1].date() == datetime.now(IST).date():
+    if not include_current_session and data.index[-1].date() == datetime.now(IST).date():
         completed_sessions = data.iloc[:-1]
     trailing_volume = completed_sessions["volume"].tail(26)
     if len(trailing_volume) < 26 or (trailing_volume <= 0).any():
@@ -85,11 +89,12 @@ def evaluate_gates(
     target_price: float | None = None,
     confirmed_at: datetime | None = None,
     require_confirmation_window: bool = True,
-    slot_capital: float = 25_000,
+    include_current_session: bool = False,
+    trade_capital: float = 5_000,
 ) -> list[GateResult]:
     """Evaluate gates using information available at the last daily close."""
-    if slot_capital <= 0:
-        raise ValueError("slot_capital must be positive.")
+    if trade_capital <= 0:
+        raise ValueError("trade_capital must be positive.")
     stock = normalize_ohlcv(stock_history)
     market = normalize_ohlcv(nifty50_history)
     close = stock["close"]
@@ -102,7 +107,7 @@ def evaluate_gates(
     def enough(series: pd.Series | None, position: int = -1) -> bool:
         return series is not None and pd.notna(series.iloc[position])
 
-    gate1 = evaluate_market_regime(market)
+    gate1 = evaluate_market_regime(market, include_current_session=include_current_session)
 
     gate2_reasons: list[str] = []
     if not all(enough(series) for series in (sma50, sma150, sma200)):
@@ -177,8 +182,8 @@ def evaluate_gates(
         from core.costs import minimum_target_for_rr, position_metrics
 
         if target_price is None:
-            objective = max(objective, minimum_target_for_rr(slot_capital, price, protective_stop))
-        metrics = position_metrics(slot_capital, price, protective_stop, objective)
+            objective = max(objective, minimum_target_for_rr(trade_capital, price, protective_stop))
+        metrics = position_metrics(trade_capital, price, protective_stop, objective)
         if metrics["net_reward_to_risk"] < 2.5:
             gate4_reasons.append("Fee-adjusted net reward-to-risk is below 2.5:1.")
 

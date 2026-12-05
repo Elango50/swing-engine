@@ -9,9 +9,9 @@ from unittest.mock import patch
 
 from core.advisory import news_advisory, pullback_probability
 from core.backtest import run_backtest
-from core.costs import estimate_delivery_costs, position_metrics
-from core.gates import distribution_days, evaluate_gates, evaluate_market_regime
-from core.portfolio import available_slots
+from core.costs import estimate_delivery_costs, minimum_target_for_rr, position_metrics
+from core.data_loader import HistoryResult
+from core.gates import GateResult, distribution_days, evaluate_gates, evaluate_market_regime
 from core.scanner import scan_nifty100, send_telegram_alert
 from core.upstox_service import UpstoxService
 
@@ -32,18 +32,31 @@ def _bars(periods: int = 360) -> pd.DataFrame:
 
 
 def test_default_position_sizing_and_fee_adjusted_risk() -> None:
-    metrics = position_metrics(25_000, 415, 397.9, 471.8)
-    assert metrics["quantity"] == 60
-    assert metrics["allocated_cash"] == 24_900
-    assert metrics["stop_loss_risk"] > 60 * (415 - 397.9)
+    metrics = position_metrics(5_000, 100, 96, 106.5)
+    assert metrics["quantity"] == 50
+    assert metrics["allocated_cash"] == 5_000
+    assert metrics["stop_loss_risk"] > 50 * (100 - 96)
     assert metrics["net_reward_to_risk"] > 0
+
+
+def test_order_ticket_target_clears_minimum_return_and_net_reward_risk() -> None:
+    trade_capital = 5_000
+    entry = 123.45
+    stop = entry * 0.96
+    target = max(entry * 1.065, minimum_target_for_rr(trade_capital, entry, stop))
+    metrics = position_metrics(trade_capital, entry, stop, target)
+
+    assert metrics["quantity"] == int(trade_capital // entry)
+    assert target >= entry * 1.065
+    assert metrics["net_reward_to_risk"] >= 2.5
+    assert metrics["net_reward"] > 0
 
 
 def test_delivery_cost_includes_both_brokerage_legs_and_sell_dp_debit() -> None:
     costs = estimate_delivery_costs(100, 110, 10)
     assert costs.buy_brokerage == 20
     assert costs.sell_brokerage == 20
-    assert costs.cdsl_dp_debit == 20
+    assert costs.cdsl_dp_debit == 18.59
     assert costs.total > costs.buy_brokerage + costs.sell_brokerage
 
 
@@ -120,23 +133,70 @@ def test_stage_two_requires_a_full_52_week_history() -> None:
     assert any("complete 52-week range" in reason for reason in gates[1].reasons)
 
 
-def test_occupied_slots_skip_scanning_without_market_requests() -> None:
-    state = {
-        "slot_capital": 25_000,
-        "slots": [{"slot": 1, "status": "active"}, {"slot": 2, "status": "active"}],
-    }
+def test_eod_gate1_counts_completed_current_session_volume() -> None:
+    history = _bars(80)
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    history.index = pd.bdate_range(end=today, periods=len(history))
+    history.index = history.index[:-1].append(pd.DatetimeIndex([pd.Timestamp(today)]))
+    for offset in (25, 20, 15, 10, 1):
+        index = len(history) - offset
+        history.iloc[index, history.columns.get_loc("close")] = history["close"].iloc[index - 1] * 0.995
+        history.iloc[index, history.columns.get_loc("volume")] = 200_000
 
-    class NoRequestService:
-        def historical_candles(self, instrument_key: str) -> pd.DataFrame:
-            raise AssertionError(f"Unexpected data request for {instrument_key}")
+    before_close = evaluate_market_regime(history)
+    after_close = evaluate_market_regime(history, include_current_session=True)
 
-    assert available_slots(state) == 0
-    assert scan_nifty100(state, NoRequestService()) == ([], [])
+    assert not any("5 distribution days" in reason for reason in before_close.reasons)
+    assert any("5 distribution days" in reason for reason in after_close.reasons)
+
+
+def test_eod_scanner_is_stateless_and_returns_all_qualifying_candidates() -> None:
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    history = _bars(360)
+    history.index = pd.bdate_range(end=today, periods=len(history))
+    history.index = history.index[:-1].append(pd.DatetimeIndex([pd.Timestamp(today)]))
+    index = HistoryResult(history, "Yahoo Finance")
+    stock = HistoryResult(history, "Yahoo Finance")
+    histories = {"^NSEI": index, "BEL": stock, "TCS": stock}
+    passed_gates = [GateResult(number, f"Gate {number}", True, ("passed",)) for number in range(1, 5)]
+    confirmation = datetime.combine(today, datetime.min.time(), tzinfo=ZoneInfo("Asia/Kolkata")).replace(hour=16)
+    with (
+        patch("core.scanner.fetch_nifty100_symbols", return_value=["BEL", "TCS"]),
+        patch("core.scanner.resolve_instrument_keys", return_value={}),
+        patch("core.scanner.load_daily_histories", return_value=(histories, {})),
+        patch("core.scanner.evaluate_market_regime", return_value=GateResult(1, "Regime", True, ("passed",))),
+        patch("core.scanner.evaluate_gates", return_value=passed_gates) as evaluate,
+        patch("core.scanner.atr_series", return_value=pd.Series([2.0], index=[history.index[-1]])),
+    ):
+        candidates, failures = scan_nifty100(
+            trade_capital=5_000,
+            confirmed_at=confirmation,
+            mode="eod",
+        )
+
+    assert not failures
+    assert [candidate["symbol"] for candidate in candidates] == ["BEL", "TCS"]
+    assert all(candidate["trade_capital"] == 5_000 for candidate in candidates)
+    assert all(candidate["quantity"] == 33 for candidate in candidates)
+    assert all(candidate["trailing_gap"] == 3.0 for candidate in candidates)
+    assert evaluate.call_args.kwargs["require_confirmation_window"] is False
+    assert evaluate.call_args.kwargs["include_current_session"] is True
 
 
 def test_telegram_errors_never_expose_bot_token() -> None:
     secret_token = "bot-secret-value"
-    candidate = {"symbol": "BEL", "entry_price": 100, "stop_price": 96, "target_price": 110}
+    candidate = {
+        "symbol": "BEL",
+        "trade_capital": 5_000,
+        "quantity": 50,
+        "entry_price": 100,
+        "stop_price": 96,
+        "trailing_gap": 3,
+        "target_price": 110,
+        "estimated_costs": 60,
+        "net_profit_at_target": 400,
+        "net_reward_to_risk": 2.7,
+    }
     with patch(
         "core.scanner.requests.post",
         side_effect=requests.Timeout(f"https://api.telegram.org/{secret_token}/sendMessage"),
@@ -146,13 +206,56 @@ def test_telegram_errors_never_expose_bot_token() -> None:
     assert secret_token not in str(error.value)
 
 
+def test_telegram_requires_credentials_when_a_review_ticket_is_sent() -> None:
+    with pytest.raises(ValueError, match="TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are required"):
+        send_telegram_alert({}, token="", chat_id="")
+
+
+def test_telegram_review_ticket_contains_order_calculations_without_placing_an_order() -> None:
+    candidate = {
+        "symbol": "BEL",
+        "trade_capital": 5_000,
+        "quantity": 50,
+        "entry_price": 100,
+        "stop_price": 96,
+        "trailing_gap": 3,
+        "target_price": 110,
+        "estimated_costs": 58.59,
+        "net_profit_at_target": 400,
+        "net_reward_to_risk": 2.7,
+    }
+    with patch("core.scanner.requests.post") as post:
+        post.return_value.json.return_value = {"ok": True}
+        send_telegram_alert(candidate, token="test-token", chat_id="test-chat")
+
+    alert_text = post.call_args.kwargs["json"]["text"]
+    assert "Qty 50" in alert_text
+    assert "1.5× ATR trailing gap" in alert_text
+    assert "Net profit at target" in alert_text
+    assert "no order was placed" in alert_text
+
+
 def test_empty_signal_backtest_preserves_initial_capital() -> None:
     history = _bars()
-    result = run_backtest(history, history, slot_capital=25_000, slots=2)
+    result = run_backtest(history, history, trade_capital=5_000)
     assert result.closed_trades == 0
     assert result.net_pnl == 0
-    assert result.equity_curve.iloc[0] == 50_000
+    assert result.equity_curve.iloc[0] == 5_000
     assert result.max_drawdown == 0
+
+
+def test_backtest_drawdown_includes_loss_on_first_measured_trade_day() -> None:
+    history = _bars()
+    history.iloc[301, history.columns.get_indexer(["open", "high", "low", "close"])] = [90, 95, 80, 90]
+    signal = pd.Series(False, index=history.index)
+    signal.iloc[300] = True
+    atr = pd.Series(1.0, index=history.index)
+
+    with patch("core.backtest._signals", return_value=(signal, atr)):
+        result = run_backtest(history, history, trade_capital=5_000, slippage_bps=0)
+
+    assert result.equity_curve.iloc[0] == 5_000
+    assert result.max_drawdown < 0
 
 
 def test_backtest_enters_next_session_and_applies_target_costs() -> None:
@@ -162,7 +265,7 @@ def test_backtest_enters_next_session_and_applies_target_costs() -> None:
     atr = pd.Series(1.0, index=history.index)
     history.iloc[302, history.columns.get_loc("high")] = 250
     with patch("core.backtest._signals", return_value=(signal, atr)):
-        result = run_backtest(history, history, slot_capital=25_000, slots=2, slippage_bps=0)
+        result = run_backtest(history, history, trade_capital=5_000, slippage_bps=0)
 
     assert result.closed_trades == 1
     assert result.trades.iloc[0]["entry_date"] == history.index[301]

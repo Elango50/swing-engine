@@ -1,1 +1,1 @@
-"""Core strategy, data access, and portfolio utilities."""
+"""Core strategy, market-data, scanner, and backtest utilities."""
