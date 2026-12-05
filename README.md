@@ -28,10 +28,18 @@ cd D:\dev\swing-engine-web
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-# Optional: Upstox improves recent data; Yahoo Finance works without this token.
-$env:UPSTOX_ANALYTICS_TOKEN = "your read-only Upstox token"
+# Optional: create a `.env` file in the project root for Upstox access.
+# It is gitignored; Yahoo Finance works for historical data without a token.
 python -m streamlit run app.py
 ```
+
+For local Upstox access, put your read-only token in the project-root `.env` file:
+
+```dotenv
+UPSTOX_ACCESS_TOKEN=your_read_only_upstox_token
+```
+
+`UPSTOX_ANALYTICS_TOKEN` is also accepted. Values already set in the shell take precedence over `.env`; keep the file private and never commit it.
 
 In Streamlit Community Cloud, deploy this repository with `app.py` as the entry point. Add the optional Upstox and Telegram credentials in **App settings → Secrets** (TOML). Without an Upstox token, daily OHLCV and backtesting continue through Yahoo Finance:
 

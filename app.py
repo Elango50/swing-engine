@@ -8,6 +8,9 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 from core.advisory import build_advisory
 from core.backtest import run_backtest

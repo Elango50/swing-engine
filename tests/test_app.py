@@ -1,6 +1,24 @@
+import os
 from pathlib import Path
 
+import pytest
 from streamlit.testing.v1 import AppTest
+
+
+def test_dashboard_loads_token_from_local_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
+    project_dir = Path(__file__).resolve().parents[1]
+    env_file = project_dir / ".env"
+    if env_file.exists():
+        pytest.skip("Preserving the existing local .env file")
+
+    monkeypatch.delenv("UPSTOX_ACCESS_TOKEN", raising=False)
+    env_file.write_text("UPSTOX_ACCESS_TOKEN=local-dotenv-test-token\n", encoding="utf-8")
+    try:
+        app = AppTest.from_file(project_dir / "app.py").run(timeout=60)
+        assert not app.exception
+        assert os.getenv("UPSTOX_ACCESS_TOKEN") == "local-dotenv-test-token"
+    finally:
+        env_file.unlink(missing_ok=True)
 
 
 def test_dashboard_renders_and_slot_capital_recalculates() -> None:
