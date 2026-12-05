@@ -43,12 +43,16 @@ def main(requested_mode: str | None = None) -> int:
         mode = _resolve_mode(requested_mode, now)
         access_token = os.getenv("UPSTOX_ANALYTICS_TOKEN") or os.getenv("UPSTOX_ACCESS_TOKEN")
         service = UpstoxService(access_token) if access_token else None
+        if service is None and mode == "live":
+            raise UpstoxAPIError(
+                "The 3:05 PM live scan requires UPSTOX_ANALYTICS_TOKEN or UPSTOX_ACCESS_TOKEN."
+            )
         if service is None:
             print("Upstox token unavailable; using Yahoo Finance history.")
 
         candidates, failures, funnel = scan_nifty100(
             service,
-            trade_capital=5_000,
+            trade_capital=25_000,
             confirmed_at=now,
             mode=mode,
         )

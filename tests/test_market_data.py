@@ -119,7 +119,7 @@ def test_yahoo_history_uses_one_multi_ticker_download() -> None:
         axis=1,
     )
     with patch("core.data_loader.yf.download", return_value=batch) as download:
-        results = fetch_yahoo_history_batch(["BEL", "^NSEI"], years=5)
+        results = fetch_yahoo_history_batch(["BEL", "^NSEI"], years=5, auto_adjust=True)
 
     assert set(results) == {"BEL", "^NSEI"}
     assert len(results["BEL"]) == 30
@@ -127,6 +127,7 @@ def test_yahoo_history_uses_one_multi_ticker_download() -> None:
     download.assert_called_once()
     assert download.call_args.kwargs["tickers"] == tickers
     assert download.call_args.kwargs["group_by"] == "ticker"
+    assert download.call_args.kwargs["auto_adjust"] is True
 
 
 def test_daily_history_loader_batches_equity_and_benchmark_fallback() -> None:

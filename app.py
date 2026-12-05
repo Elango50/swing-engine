@@ -7,11 +7,12 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 from dotenv import load_dotenv
 
 from core.advisory import build_advisory
-from core.backtest import run_backtest
+from core.backtest import load_nifty100_backtest_data, run_backtest
 from core.costs import estimate_delivery_costs, minimum_target_for_rr, position_metrics
 from core.data_loader import (
     HistoryResult,
@@ -26,7 +27,7 @@ from core.upstox_service import UpstoxAPIError, UpstoxService
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
 IST = ZoneInfo("Asia/Kolkata")
-DEFAULT_TRADE_CAPITAL = 5_000
+DEFAULT_TRADE_CAPITAL = 25_000
 st.set_page_config(
     page_title="Swing Engine | Nifty 100",
     page_icon=":material/query_stats:",
@@ -99,7 +100,7 @@ def _render_ticket_metrics(
         st.metric("Quantity", f"{quantity}")
         st.metric("Allocated cash", _currency(allocated_cash))
         st.metric("Initial stop-loss", _currency(stop))
-        st.metric("1.5× ATR(14) trail gap", _currency(trailing_gap))
+        st.metric("2.0× ATR(14) trail gap", _currency(trailing_gap))
         st.metric("Target", _currency(target))
         st.metric("Round-trip fees", _currency(fees))
         st.metric("Net profit at target", _currency(net_profit))
@@ -166,7 +167,7 @@ if order_ticket_tab.open:
         st.subheader("Delivery order-ticket calculator")
         st.caption(
             "Uses the latest daily close unless you enter a reference price. "
-            "Initial stop is 4% below entry; the trailing stop follows at 1.5× ATR(14)."
+            "Initial stop is 4% below entry; the 2.0× ATR(14) trail activates after a 6% favorable move."
         )
         symbol_col, price_col = st.columns(2)
         with symbol_col:
@@ -200,7 +201,7 @@ if order_ticket_tab.open:
                 if atr14 <= 0:
                     raise ValueError("ATR(14) must be positive to calculate a trailing gap.")
                 stop = entry * 0.96
-                target = max(entry * 1.065, minimum_target_for_rr(trade_capital, entry, stop))
+                target = max(entry * 1.085, minimum_target_for_rr(trade_capital, entry, stop))
                 metrics = position_metrics(trade_capital, entry, stop, target)
                 quantity = int(metrics["quantity"])
                 if quantity <= 0:
@@ -215,7 +216,7 @@ if order_ticket_tab.open:
                         quantity=quantity,
                         allocated_cash=float(metrics["allocated_cash"]),
                         stop=stop,
-                        trailing_gap=1.5 * atr14,
+                        trailing_gap=2.0 * atr14,
                         target=target,
                         fees=fees.total,
                         net_profit=float(metrics["net_reward"]),
@@ -247,7 +248,7 @@ if order_ticket_tab.open:
             ("Gate 1 · Nifty 50 regime", "Close above 50-DMA; fewer than five distribution days in 25 sessions."),
             ("Gate 2 · Stage 2 trend", "Close > SMA(50) > SMA(150) > SMA(200), rising SMA(200), relative strength."),
             ("Gate 3 · Pullback / VCP", "Green close in upper range, quiet volume, higher swing low, near 50-DMA."),
-            ("Gate 4 · Risk / fees", "2–7% stop, 1.5× ATR trail, ≥6.5% target, net R:R ≥2.5:1."),
+            ("Gate 4 · Risk / fees", "2–4.5% stop, ≥8.5% target, net R:R ≥2.5:1; 2× ATR trail after +6%."),
         ]
         with st.grid("auto", min_column_width=220, gap="small"):
             for name, description in gates:
@@ -280,9 +281,10 @@ if scanner_tab.open:
         elif scan_mode == "eod":
             st.caption("End-of-day mode checks today's completed daily candles.")
         else:
-            st.caption("Live mode refreshes the current daily bars with Upstox quotes when available.")
-            if not _upstox_token():
-                st.warning("No Upstox token is configured; live quote confirmation is unavailable.")
+            st.caption("Live mode requires fresh Upstox quotes; historical-only data cannot qualify a live setup.")
+            token_configured = bool(_upstox_token())
+            if not token_configured:
+                st.warning("Configure an Upstox token to enable live scans; historical Yahoo data alone is not sufficient.")
         send_alerts = (
             st.checkbox("Send passed candidates to Telegram", value=False)
             if scan_mode is not None
@@ -292,7 +294,8 @@ if scanner_tab.open:
             "Run temporary dry-run scan" if dry_run_enabled else "Run four-gate scan",
             type="primary",
             icon=":material/search:",
-            disabled=scan_mode is None and not dry_run_enabled,
+            disabled=(scan_mode is None and not dry_run_enabled)
+            or (scan_mode == "live" and not _upstox_token()),
         ):
             try:
                 token = _upstox_token()
@@ -399,83 +402,154 @@ if scanner_tab.open:
 
 if backtest_tab.open:
     with backtest_tab:
-        st.subheader("Cost-adjusted daily OHLCV backtest")
+        st.subheader("Five-year cost-adjusted Nifty 100 backtest")
         st.caption(
-            "Daily OHLCV downloads automatically in a Yahoo Finance batch with Upstox recent-candle overlays. "
-            "One trade uses the Trade Capital amount above."
+            "Downloads auto-adjusted daily OHLCV for the current Nifty 100 universe and Nifty 50 in one Yahoo Finance batch. "
+            "The local Parquet cache is reused for 24 hours. Trade Capital is allocated per position; at most two "
+            "positions are open, for a ₹50,000 default exposure."
         )
-        symbol_col, period_col = st.columns(2)
-        with symbol_col:
-            backtest_symbol = st.text_input("Nifty 100 equity symbol", value="BEL", max_chars=24, key="backtest_symbol")
-        with period_col:
-            history_years = st.selectbox("Daily history", [3, 5, 10], index=1, format_func=lambda value: f"{value} years")
-        slippage_bps = st.number_input(
-            "Slippage (basis points per fill)",
-            min_value=0,
-            max_value=100,
-            value=5,
-            step=1,
-            key="backtest_slippage",
-        )
-        if st.button("Fetch candles & run backtest", type="primary", icon=":material/play_arrow:"):
-            token = _upstox_token()
-            normalized_symbol = backtest_symbol.strip().upper()
+        if st.button(
+            "Fetch five-year data & run portfolio backtest",
+            type="primary",
+            icon=":material/play_arrow:",
+        ):
             try:
-                try:
-                    instrument_map = _load_instrument_map(token) if token else {}
-                except UpstoxAPIError as exc:
-                    instrument_map = {}
-                    st.warning(f"Upstox instrument lookup failed; using Yahoo Finance: {exc}")
-                history_results, history_failures = _load_history_batch(
-                    (normalized_symbol, "^NSEI"),
-                    (instrument_map.get(normalized_symbol), "NSE_INDEX|Nifty 50"),
-                    int(history_years),
-                    token,
-                )
-                missing = [
-                    f"{symbol}: {history_failures.get(symbol, 'no daily history returned')}"
-                    for symbol in (normalized_symbol, "^NSEI")
-                    if symbol not in history_results
-                ]
-                if missing:
-                    raise RuntimeError("; ".join(missing))
-                stock_result = history_results[normalized_symbol]
-                market_result = history_results["^NSEI"]
-                result = run_backtest(
-                    stock_result.history,
-                    market_result.history,
-                    trade_capital=trade_capital,
-                    slippage_bps=float(slippage_bps),
-                )
+                with st.spinner("Loading the five-year adjusted OHLCV batch and simulating trades..."):
+                    data = load_nifty100_backtest_data()
+                    result = run_backtest(
+                        data.stock_histories,
+                        data.market_history,
+                        trade_capital=trade_capital,
+                        max_open_trades=2,
+                        slippage_bps=10,
+                    )
+                expected_equities = len(data.requested_symbols) - 1
+                cache_status = "24-hour cache hit" if data.cache_hit else "cache refreshed"
                 st.caption(
-                    f"{normalized_symbol}: {stock_result.source} · Nifty 50: {market_result.source} · "
-                    f"{len(stock_result.history):,} / {len(market_result.history):,} daily sessions."
+                    f"Loaded {len(data.stock_histories)} of {expected_equities} equity histories · "
+                    f"Nifty 50 benchmark included · {cache_status}."
                 )
+                if data.missing_symbols:
+                    st.warning(
+                        f"{len(data.missing_symbols)} Nifty 100 symbols were unavailable in the Yahoo Finance batch."
+                    )
+                    with st.expander("Unavailable symbols"):
+                        st.write(", ".join(data.missing_symbols))
+
                 metrics = result.summary()
-                with st.grid("auto", min_column_width=130, gap="small"):
-                    st.metric("Net P&L", _currency(float(metrics["net_pnl"])))
-                    st.metric("Win rate", f"{float(metrics['win_rate']):.1%}")
-                    factor = float(metrics["profit_factor"])
-                    st.metric("Profit factor", "∞" if factor == float("inf") else f"{factor:.2f}")
-                    st.metric("Max drawdown", f"{float(metrics['max_drawdown']):.1%}")
-                    st.metric("Closed trades", f"{int(metrics['closed_trades'])}")
-                if not result.trades.empty:
-                    st.dataframe(result.trades, hide_index=True, alt="Completed trades with delivery fees and net profit or loss")
-                else:
-                    st.info("No closed trades were generated by this sample. Net P&L includes marked-to-market open positions.")
-                equity_frame = result.equity_curve.rename("Portfolio equity").rename_axis("Date").reset_index()
-                st.echarts_chart(
-                    {
-                        "dataset": {"source": equity_frame},
-                        "tooltip": {"trigger": "axis", "valueFormatter": "₹%.2f"},
-                        "xAxis": {"type": "time"},
-                        "yAxis": {"type": "value"},
-                        "dataZoom": [{"type": "inside"}, {"type": "slider"}],
-                        "series": [{"type": "line", "showSymbol": False, "encode": {"x": "Date", "y": "Portfolio equity"}}],
-                    },
-                    alt="Backtest portfolio equity after estimated fees and slippage",
+                diagnostics = result.trade_diagnostics()
+                factor = float(metrics["profit_factor"])
+                with st.grid("auto", min_column_width=145, gap="small"):
+                    st.metric("Total Trades", int(metrics["total_trades"]), border=True)
+                    st.metric("Win Rate (%)", f"{float(metrics['win_rate']):.1%}", border=True)
+                    st.metric(
+                        "Profit Factor",
+                        "∞" if factor == float("inf") else f"{factor:.2f}",
+                        border=True,
+                    )
+                    st.metric(
+                        "Net P&L After All Fees (₹)",
+                        _currency(float(metrics["net_pnl"])),
+                        border=True,
+                    )
+                    st.metric(
+                        "Max Drawdown (%)",
+                        f"{abs(float(metrics['max_drawdown'])):.1%}",
+                        border=True,
+                    )
+
+                average_winner = diagnostics["average_winner_pct"]
+                average_loser = diagnostics["average_loser_pct"]
+                average_holding = diagnostics["average_holding_days"]
+                diagnostics_table = pd.DataFrame(
+                    [
+                        {
+                            "Profit Factor": "∞" if factor == float("inf") else f"{factor:.2f}",
+                            "Net P&L After Fees (₹)": _currency(float(metrics["net_pnl"])),
+                            "Average winner (%)": (
+                                f"{float(average_winner):+.2f}%" if average_winner is not None else "N/A"
+                            ),
+                            "Average loser (%)": (
+                                f"{float(average_loser):.2f}%" if average_loser is not None else "N/A"
+                            ),
+                            "Average holding days": (
+                                f"{float(average_holding):.1f}" if average_holding is not None else "N/A"
+                            ),
+                            "Total Upstox fees paid (₹)": _currency(float(diagnostics["total_fees"] or 0.0)),
+                        }
+                    ]
                 )
-            except (ValueError, RuntimeError, UpstoxAPIError) as exc:
+                st.subheader("Trade diagnostics")
+                st.dataframe(
+                    diagnostics_table,
+                    hide_index=True,
+                    alt="Profit factor, net P&L, average winner and loser returns, average holding days, and total estimated Upstox fees",
+                )
+
+                st.subheader("Split-period comparison")
+                period_results = result.period_comparison()
+                period_table = pd.DataFrame(
+                    {
+                        "Period": period_results["period"],
+                        "Trades": period_results["total_trades"],
+                        "Win Rate": period_results["win_rate"].map(lambda value: f"{value:.1%}"),
+                        "Profit Factor": period_results["profit_factor"].map(
+                            lambda value: "∞" if value == float("inf") else f"{value:.2f}"
+                        ),
+                        "Net P&L After All Fees (₹)": period_results["net_pnl"].map(_currency),
+                        "Max Drawdown": period_results["max_drawdown"].map(
+                            lambda value: f"{abs(value):.1%}"
+                        ),
+                    }
+                )
+                st.dataframe(
+                    period_table,
+                    hide_index=True,
+                    alt="Backtest performance comparison for 2021–2023 and 2024–2026",
+                )
+
+                equity_figure = go.Figure(
+                    go.Scatter(
+                        x=result.equity_curve.index,
+                        y=result.equity_curve.values,
+                        mode="lines",
+                        name="Portfolio equity",
+                        line={"width": 2},
+                        hovertemplate="%{x|%Y-%m-%d}<br>₹%{y:,.2f}<extra></extra>",
+                    )
+                )
+                equity_figure.update_layout(
+                    title="Portfolio equity after slippage and delivery fees",
+                    xaxis_title="Date",
+                    yaxis_title="Equity (₹)",
+                    yaxis_tickformat=",.0f",
+                    hovermode="x unified",
+                )
+                st.plotly_chart(
+                    equity_figure,
+                    width="stretch",
+                    alt="Five-year portfolio equity curve after estimated delivery fees and slippage",
+                )
+
+                st.subheader("Recent closed trades")
+                if not result.trades.empty:
+                    recent_trades = result.trades.sort_values("exit_date", ascending=False).head(20)
+                    st.dataframe(
+                        recent_trades,
+                        hide_index=True,
+                        alt="Most recent closed trades with exit reason, fees, and net profit or loss",
+                    )
+                else:
+                    st.info("No closed trades were generated by this five-year sample.")
+                st.caption(
+                        "Signals are evaluated and approximated as entries at the same daily close, with 0.10% "
+                        "slippage per side; daily OHLCV cannot reproduce the exact 3:15 PM quote. Trailing stops "
+                        "activate after a 6% favorable move and use 2× ATR(14); positions exit after at most 45 "
+                        "subsequent trading sessions. Stops are checked before targets, and open positions are "
+                        "force-closed on the last available close. Current Nifty 100 constituents are used for the "
+                        "full history, so historical universe membership may introduce survivorship bias."
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
                 st.error(f"Backtest data or calculation error: {exc}")
 
 if upstox_tab.open:

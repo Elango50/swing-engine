@@ -120,7 +120,7 @@ def evaluate_gates(
     confirmed_at: datetime | None = None,
     require_confirmation_window: bool = True,
     include_current_session: bool = False,
-    trade_capital: float = 5_000,
+    trade_capital: float = 25_000,
 ) -> list[GateResult]:
     """Evaluate gates using information available at the last daily close."""
     if trade_capital <= 0:
@@ -198,16 +198,16 @@ def evaluate_gates(
     gate4_reasons: list[str] = []
     price = float(entry_price if entry_price is not None else current_close)
     protective_stop = stop_price if stop_price is not None else price * 0.96
-    objective = target_price if target_price is not None else price * 1.065
-    if not 0.02 <= (price - protective_stop) / price <= 0.07:
-        gate4_reasons.append("Stop-loss must be 2%–7% below entry.")
+    objective = target_price if target_price is not None else price * 1.085
+    if not 0.02 <= (price - protective_stop) / price <= 0.045:
+        gate4_reasons.append("Stop-loss must be 2%–4.5% below entry.")
     if not enough(atr14) or float(atr14.iloc[-1]) <= 0:
-        gate4_reasons.append("ATR(14) is unavailable for the 1.5x trailing gap.")
+        gate4_reasons.append("ATR(14) is unavailable for the 2.0x trailing gap.")
         trailing_gap = float("nan")
     else:
-        trailing_gap = 1.5 * float(atr14.iloc[-1])
-    if objective < price * 1.065:
-        gate4_reasons.append("Target must be at least 6.5% above entry.")
+        trailing_gap = 2.0 * float(atr14.iloc[-1])
+    if objective < price * 1.085:
+        gate4_reasons.append("Target must be at least 8.5% above entry.")
     if price > 0 and protective_stop > 0 and objective > 0:
         from core.costs import minimum_target_for_rr, position_metrics
 
@@ -226,6 +226,9 @@ def evaluate_gates(
             "Risk, ATR trail & fee hurdle",
             not gate4_reasons,
             tuple(gate4_reasons)
-            or (f"Risk checks passed; 1.5x ATR trailing gap is ₹{trailing_gap:.2f}.",),
+            or (
+                f"Risk checks passed; 2.0x ATR trailing gap is ₹{trailing_gap:.2f}, "
+                "activated after a 6.0% favorable move.",
+            ),
         ),
     ]

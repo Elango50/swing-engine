@@ -53,6 +53,7 @@ def fetch_yahoo_history_batch(
     symbols: list[str] | tuple[str, ...],
     *,
     years: int = 5,
+    auto_adjust: bool = False,
     timeout: int = 20,
 ) -> dict[str, pd.DataFrame]:
     if not 1 <= years <= 10:
@@ -67,7 +68,7 @@ def fetch_yahoo_history_batch(
             period=f"{years}y",
             interval="1d",
             group_by="ticker",
-            auto_adjust=False,
+            auto_adjust=auto_adjust,
             actions=False,
             progress=False,
             threads=True,

@@ -5,3 +5,5 @@ __pycache__/
 .env
 .streamlit/secrets.toml
 *.log
+data/backtest_cache.parquet
+data/backtest_cache.parquet.tmp

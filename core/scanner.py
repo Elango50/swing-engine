@@ -36,7 +36,7 @@ def _funnel_from_regime(loaded: int, regime: GateResult) -> ScanFunnel:
 def scan_nifty100(
     service: UpstoxService | None = None,
     *,
-    trade_capital: float = 5_000,
+    trade_capital: float = 25_000,
     confirmed_at: datetime | None = None,
     mode: Literal["live", "eod"] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], ScanFunnel]:
@@ -59,15 +59,28 @@ def scan_nifty100(
         raise ValueError("Live scans require the 3:00–3:25 PM IST confirmation window.")
     if mode == "eod" and local_confirmation.time() < time(15, 30):
         raise ValueError("End-of-day scans require a confirmation time at or after 3:30 PM IST.")
+    if mode == "live" and service is None:
+        raise UpstoxAPIError(
+            "Live scans require an Upstox token for fresh current-session quotes; "
+            "refusing to qualify symbols from historical-only data."
+        )
 
     symbols = fetch_nifty100_symbols()
     try:
         mapping = resolve_instrument_keys(service)
     except UpstoxAPIError as exc:
+        if mode == "live":
+            raise UpstoxAPIError(
+                f"Live scan cannot continue without the Upstox Nifty 100 instrument map: {exc}"
+            ) from exc
         mapping = {}
         failures = [f"Upstox instrument map unavailable; Yahoo Finance fallback will be used: {exc}"]
     else:
         failures = []
+    if mode == "live" and not mapping:
+        raise UpstoxAPIError(
+            "Live scan cannot continue without Upstox instrument keys for current-session quote confirmation."
+        )
     instrument_keys = {symbol: key for symbol, key in mapping.items()}
     instrument_keys[NIFTY100_SYMBOL] = NIFTY50_KEY
     histories, history_failures = load_daily_histories(
@@ -80,23 +93,14 @@ def scan_nifty100(
     index = histories.get(NIFTY100_SYMBOL)
     if index is None:
         reason = history_failures.get(NIFTY100_SYMBOL, "No Nifty 50 daily history returned.")
-        return (
-            [],
-            failures + [f"Nifty 50: {reason}"],
-            ScanFunnel(loaded, "FAIL", None, None, None),
-        )
+        raise RuntimeError(f"Nifty 50 history is required for a valid scan: {reason}")
     nifty_history = index.history
     for symbol in symbols:
         if symbol in history_failures:
             failures.append(f"{symbol}: {history_failures[symbol]}")
 
     if mode == "eod" and index.history.index[-1].date() != local_confirmation.date():
-        regime = evaluate_market_regime(nifty_history, include_current_session=True)
-        return (
-            [],
-            failures + ["Nifty 50 has no completed daily candle for the current IST session."],
-            _funnel_from_regime(loaded, regime),
-        )
+        raise RuntimeError("Nifty 50 has no completed daily candle for the current IST session.")
 
     histories_by_symbol: dict[str, tuple[HistoryResult, str | None] | None] = {
         symbol: (histories[symbol], mapping.get(symbol))
@@ -138,6 +142,8 @@ def scan_nifty100(
                 continue
             result, instrument_key = position
             if instrument_key is None:
+                failures.append(f"{symbol}: no Upstox instrument key; live quote confirmation is unavailable.")
+                histories_by_symbol[symbol] = None
                 continue
             quote = quote_by_instrument.get(instrument_key)
             if quote is None:
@@ -179,7 +185,7 @@ def scan_nifty100(
         try:
             entry = float(history["close"].iloc[-1])
             stop = entry * 0.96
-            target = max(entry * 1.065, minimum_target_for_rr(trade_capital, entry, stop))
+            target = max(entry * 1.085, minimum_target_for_rr(trade_capital, entry, stop))
             metrics = position_metrics(trade_capital, entry, stop, target)
             atr14 = float(atr_series(history).iloc[-1])
             if atr14 <= 0:
@@ -215,7 +221,7 @@ def scan_nifty100(
                     "trade_capital": trade_capital,
                     "quantity": int(metrics["quantity"]),
                     "allocated_cash": float(metrics["allocated_cash"]),
-                    "trailing_gap": 1.5 * atr14,
+                    "trailing_gap": 2.0 * atr14,
                     "estimated_costs": estimate_delivery_costs(entry, target, int(metrics["quantity"])).total,
                     "net_profit_at_target": float(metrics["net_reward"]),
                     "net_reward_to_risk": float(metrics["net_reward_to_risk"]),
@@ -249,7 +255,7 @@ def send_telegram_alert(candidate: dict[str, Any], *, token: str, chat_id: str, 
         f"Trade capital ₹{candidate['trade_capital']:.2f} | "
         f"Qty {candidate['quantity']} | Entry ₹{candidate['entry_price']:.2f}\n"
         f"Initial SL ₹{candidate['stop_price']:.2f} | "
-        f"1.5× ATR trailing gap ₹{candidate['trailing_gap']:.2f} | "
+        f"2.0× ATR trailing gap ₹{candidate['trailing_gap']:.2f} (activates at +6%) | "
         f"Target ₹{candidate['target_price']:.2f}\n"
         f"Est. round-trip fees ₹{candidate['estimated_costs']:.2f} | "
         f"Net profit at target ₹{candidate['net_profit_at_target']:.2f} | "

@@ -1,4 +1,5 @@
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -8,12 +9,12 @@ import requests
 from unittest.mock import Mock, patch
 
 from core.advisory import news_advisory, pullback_probability
-from core.backtest import run_backtest
+from core.backtest import BacktestResult, load_nifty100_backtest_data, run_backtest
 from core.costs import estimate_delivery_costs, minimum_target_for_rr, position_metrics
 from core.data_loader import HistoryResult
 from core.gates import GateResult, distribution_days, evaluate_gates, evaluate_market_regime
 from core.scanner import scan_nifty100, send_telegram_alert
-from core.upstox_service import UpstoxService, nifty100_instrument_map
+from core.upstox_service import UpstoxAPIError, UpstoxService, nifty100_instrument_map
 
 
 def _bars(periods: int = 360) -> pd.DataFrame:
@@ -43,11 +44,11 @@ def test_order_ticket_target_clears_minimum_return_and_net_reward_risk() -> None
     trade_capital = 5_000
     entry = 123.45
     stop = entry * 0.96
-    target = max(entry * 1.065, minimum_target_for_rr(trade_capital, entry, stop))
+    target = max(entry * 1.085, minimum_target_for_rr(trade_capital, entry, stop))
     metrics = position_metrics(trade_capital, entry, stop, target)
 
     assert metrics["quantity"] == int(trade_capital // entry)
-    assert target >= entry * 1.065
+    assert target >= entry * 1.085
     assert metrics["net_reward_to_risk"] >= 2.5
     assert metrics["net_reward"] > 0
 
@@ -142,6 +143,43 @@ def test_stage_two_requires_a_full_52_week_history() -> None:
     assert any("complete 52-week range" in reason for reason in gates[1].reasons)
 
 
+def test_gate_four_enforces_tighter_stop_and_target_thresholds() -> None:
+    history = _bars()
+    gates = evaluate_gates(
+        history,
+        history,
+        entry_price=100.0,
+        stop_price=95.0,
+        target_price=108.0,
+        trade_capital=5_000,
+    )
+
+    assert any("2%–4.5%" in reason for reason in gates[3].reasons)
+    assert any("at least 8.5%" in reason for reason in gates[3].reasons)
+
+
+def test_live_scan_fails_closed_without_upstox_token_or_instrument_map() -> None:
+    confirmation = datetime(2026, 12, 4, 15, 5, tzinfo=ZoneInfo("Asia/Kolkata"))
+    with patch("core.scanner.fetch_nifty100_symbols") as fetch_symbols:
+        with pytest.raises(UpstoxAPIError, match="require an Upstox token"):
+            scan_nifty100(confirmed_at=confirmation, mode="live")
+    fetch_symbols.assert_not_called()
+
+    with (
+        patch("core.scanner.fetch_nifty100_symbols", return_value=["BEL"]),
+        patch(
+            "core.scanner.resolve_instrument_keys",
+            side_effect=UpstoxAPIError("instrument service unavailable"),
+        ),
+    ):
+        with pytest.raises(UpstoxAPIError, match="instrument map"):
+            scan_nifty100(
+                UpstoxService("test-token"),
+                confirmed_at=confirmation,
+                mode="live",
+            )
+
+
 def test_eod_gate1_counts_completed_current_session_volume() -> None:
     history = _bars(80)
     today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
@@ -218,7 +256,7 @@ def test_eod_scanner_is_stateless_and_returns_all_qualifying_candidates() -> Non
     assert [candidate["symbol"] for candidate in candidates] == ["BEL", "TCS"]
     assert all(candidate["trade_capital"] == 5_000 for candidate in candidates)
     assert all(candidate["quantity"] == 33 for candidate in candidates)
-    assert all(candidate["trailing_gap"] == 3.0 for candidate in candidates)
+    assert all(candidate["trailing_gap"] == 4.0 for candidate in candidates)
     assert evaluate.call_args.kwargs["require_confirmation_window"] is False
     assert evaluate.call_args.kwargs["include_current_session"] is True
     assert funnel.loaded == 5
@@ -320,7 +358,8 @@ def test_telegram_review_ticket_contains_order_calculations_without_placing_an_o
 
     alert_text = post.call_args.kwargs["json"]["text"]
     assert "Qty 50" in alert_text
-    assert "1.5× ATR trailing gap" in alert_text
+    assert "2.0× ATR trailing gap" in alert_text
+    assert "activates at +6%" in alert_text
     assert "Net profit at target" in alert_text
     assert "no order was placed" in alert_text
 
@@ -330,7 +369,7 @@ def test_empty_signal_backtest_preserves_initial_capital() -> None:
     result = run_backtest(history, history, trade_capital=5_000)
     assert result.closed_trades == 0
     assert result.net_pnl == 0
-    assert result.equity_curve.iloc[0] == 5_000
+    assert result.equity_curve.iloc[0] == 10_000
     assert result.max_drawdown == 0
 
 
@@ -342,26 +381,205 @@ def test_backtest_drawdown_includes_loss_on_first_measured_trade_day() -> None:
     atr = pd.Series(1.0, index=history.index)
 
     with patch("core.backtest._signals", return_value=(signal, atr)):
-        result = run_backtest(history, history, trade_capital=5_000, slippage_bps=0)
+        result = run_backtest(
+            history,
+            history,
+            trade_capital=5_000,
+            max_open_trades=1,
+            slippage_bps=0,
+        )
 
-    assert result.equity_curve.iloc[0] == 5_000
+    assert result.equity_curve.iloc[0] == 10_000
+    assert result.capital_base == 10_000
+    assert result.max_drawdown == pytest.approx(
+        (result.equity_curve.min() - 10_000) / 10_000
+    )
     assert result.max_drawdown < 0
 
 
-def test_backtest_enters_next_session_and_applies_target_costs() -> None:
+def test_backtest_enters_at_signal_close_with_slippage_and_ignores_signal_bar_extremes() -> None:
     history = _bars()
     signal = pd.Series(False, index=history.index)
     signal.iloc[300] = True
     atr = pd.Series(1.0, index=history.index)
+    history.iloc[300, history.columns.get_loc("open")] = 50
+    history.iloc[300, history.columns.get_loc("high")] = 120
+    history.iloc[300, history.columns.get_loc("low")] = 80
     history.iloc[302, history.columns.get_loc("high")] = 250
     with patch("core.backtest._signals", return_value=(signal, atr)):
-        result = run_backtest(history, history, trade_capital=5_000, slippage_bps=0)
+        result = run_backtest(history, history, trade_capital=5_000)
 
     assert result.closed_trades == 1
-    assert result.trades.iloc[0]["entry_date"] == history.index[301]
+    assert result.trades.iloc[0]["entry_date"] == history.index[300]
+    assert result.trades.iloc[0]["entry_price"] == pytest.approx(
+        history["close"].iloc[300] * 1.001
+    )
     assert result.trades.iloc[0]["exit_date"] == history.index[302]
     assert result.trades.iloc[0]["exit_reason"] == "target"
     assert result.trades.iloc[0]["fees"] > 0
+
+
+def test_portfolio_backtest_caps_open_positions_and_deducts_round_trip_costs() -> None:
+    dates = pd.bdate_range("2024-01-01", periods=20)
+    history = pd.DataFrame(
+        {
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.0,
+            "volume": 100_000,
+        },
+        index=dates,
+    )
+    signal = pd.Series(False, index=dates)
+    signal.iloc[0] = True
+    atr = pd.Series(2.0, index=dates)
+
+    with patch("core.backtest._signals", return_value=(signal, atr)):
+        result = run_backtest(
+            {"AAA": history, "BBB": history, "CCC": history},
+            history,
+            trade_capital=5_000,
+            max_open_trades=2,
+        )
+
+    assert set(result.trades["symbol"]) == {"AAA", "BBB"}
+    assert result.trades["quantity"].tolist() == [49, 49]
+    for trade in result.trades.itertuples():
+        entry_price = float(trade.entry_price)
+        exit_price = float(trade.exit_price)
+        quantity = int(trade.quantity)
+        assert entry_price == pytest.approx(100.0 * 1.001)
+        assert exit_price == pytest.approx(100.0 * 0.999)
+        expected_costs = estimate_delivery_costs(entry_price, exit_price, quantity)
+        assert trade.fees == expected_costs.total
+        assert float(trade.net_pnl) == pytest.approx(
+            quantity * (exit_price - entry_price) - expected_costs.total
+        )
+        assert trade.exit_reason == "end of data"
+
+
+def test_backtest_trailing_stop_activates_after_close_and_exits_next_session() -> None:
+    dates = pd.bdate_range("2024-01-01", periods=35)
+    history = pd.DataFrame(
+        {
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.0,
+            "volume": 100_000,
+        },
+        index=dates,
+    )
+    history.loc[dates[1], ["high", "close"]] = [106.0, 106.0]
+    history.loc[dates[2], ["open", "high", "low", "close"]] = [105.0, 106.0, 102.0, 104.0]
+    signal = pd.Series(False, index=dates)
+    signal.iloc[0] = True
+    atr = pd.Series(2.0, index=dates)
+
+    with patch("core.backtest._signals", return_value=(signal, atr)):
+        result = run_backtest(history, history, trade_capital=5_000, slippage_bps=0)
+
+    trade = result.trades.iloc[0]
+    assert trade["exit_date"] == dates[2]
+    assert trade["exit_reason"] == "trailing stop"
+    assert trade["exit_price"] == pytest.approx(102.0)
+
+
+def test_backtest_does_not_activate_trailing_stop_before_six_percent_gain() -> None:
+    dates = pd.bdate_range("2024-01-01", periods=25)
+    history = pd.DataFrame(
+        {
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.0,
+            "volume": 100_000,
+        },
+        index=dates,
+    )
+    history.loc[dates[1], ["high", "close"]] = [105.99, 105.99]
+    history.loc[dates[2], ["open", "high", "low", "close"]] = [100.0, 101.0, 95.0, 100.0]
+    signal = pd.Series(False, index=dates)
+    signal.iloc[0] = True
+    atr = pd.Series(2.0, index=dates)
+
+    with patch("core.backtest._signals", return_value=(signal, atr)):
+        result = run_backtest(history, history, trade_capital=5_000, slippage_bps=0)
+
+    trade = result.trades.iloc[0]
+    assert trade["exit_reason"] == "stop loss"
+    assert trade["exit_price"] == pytest.approx(96.0)
+
+
+def test_backtest_enforces_45_session_maximum_hold() -> None:
+    history = _bars(55)
+    history.loc[:, ["open", "high", "low", "close"]] = [100.0, 101.0, 99.0, 100.0]
+    signal = pd.Series(False, index=history.index)
+    signal.iloc[0] = True
+    atr = pd.Series(1.0, index=history.index)
+
+    with patch("core.backtest._signals", return_value=(signal, atr)):
+        result = run_backtest(history, history, trade_capital=5_000, slippage_bps=0)
+
+    trade = result.trades.iloc[0]
+    assert trade["exit_reason"] == "max holding period"
+    assert trade["bars_held"] == 45
+    assert trade["exit_date"] == history.index[45]
+
+
+def test_backtest_trade_diagnostics_include_returns_holding_time_and_fees() -> None:
+    trades = pd.DataFrame(
+        [
+            {"entry_price": 100.0, "quantity": 10, "net_pnl": 200.0, "bars_held": 5, "fees": 50.0},
+            {"entry_price": 100.0, "quantity": 10, "net_pnl": -100.0, "bars_held": 15, "fees": 60.0},
+        ]
+    )
+    result = BacktestResult(
+        trades=trades,
+        equity_curve=pd.Series(dtype=float),
+        win_rate=0.5,
+        profit_factor=2.0,
+        max_drawdown=-0.01,
+        net_pnl=100.0,
+        closed_trades=2,
+    )
+
+    assert result.trade_diagnostics() == {
+        "average_winner_pct": 20.0,
+        "average_loser_pct": -10.0,
+        "average_holding_days": 10.0,
+        "total_fees": 110.0,
+    }
+
+
+def test_backtest_data_uses_adjusted_batch_and_reuses_24_hour_parquet_cache(tmp_path: Path) -> None:
+    history = _bars(300)
+    cache_path = tmp_path / "data" / "backtest_cache.parquet"
+    returned = {"BEL": history, "SUNPHARMA": history, "^NSEI": history}
+    with (
+        patch("core.backtest.fetch_nifty100_symbols", return_value=["BEL", "SUNPHARMA"]),
+        patch("core.backtest.fetch_yahoo_history_batch", return_value=returned) as batch,
+    ):
+        fetched = load_nifty100_backtest_data(cache_path)
+        assert not fetched.cache_hit
+        assert set(fetched.stock_histories) == {"BEL", "SUNPHARMA"}
+        assert cache_path.exists()
+        batch.assert_called_once_with(
+            ["BEL", "SUNPHARMA", "^NSEI"],
+            years=5,
+            auto_adjust=True,
+        )
+
+        cache_time = datetime.fromtimestamp(cache_path.stat().st_mtime, timezone.utc)
+        reused = load_nifty100_backtest_data(cache_path, now=cache_time + timedelta(hours=23))
+        assert reused.cache_hit
+        assert set(reused.stock_histories) == {"BEL", "SUNPHARMA"}
+        batch.assert_called_once()
+
+        expired = load_nifty100_backtest_data(cache_path, now=cache_time + timedelta(hours=25))
+        assert not expired.cache_hit
+        assert batch.call_count == 2
 
 
 def test_historical_reader_uses_multi_year_v3_daily_endpoint() -> None:

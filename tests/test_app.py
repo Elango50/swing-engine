@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from core.backtest import BacktestData, BacktestResult
 from core.data_loader import HistoryResult
 from core.gates import ScanFunnel
 
@@ -32,7 +33,7 @@ def test_dashboard_has_single_trade_capital_input_with_required_defaults() -> No
     app = AppTest.from_file(app_path).run(timeout=60)
     assert not app.exception
     capital_input = app.number_input(key="trade_capital")
-    assert capital_input.value == 5_000
+    assert capital_input.value == 25_000
     assert capital_input.min == 5_000
     assert capital_input.max == 100_000
     assert capital_input.step == 1_000
@@ -59,6 +60,7 @@ def test_order_ticket_uses_trade_capital_and_shows_fee_adjusted_metrics() -> Non
         index=dates,
     )
     app = AppTest.from_file(app_path).run(timeout=60)
+    app.number_input(key="trade_capital").set_value(5_000).run(timeout=60)
     app.number_input(key="ticket_entry_override").set_value(100).run(timeout=60)
     with patch(
         "core.data_loader.load_daily_history",
@@ -70,9 +72,114 @@ def test_order_ticket_uses_trade_capital_and_shows_fee_adjusted_metrics() -> Non
     metric_values = {metric.label: metric.value for metric in app.metric}
     assert metric_values["Quantity"] == "50"
     assert metric_values["Initial stop-loss"] == "₹96.00"
-    assert metric_values["1.5× ATR(14) trail gap"] == "₹6.00"
+    assert metric_values["2.0× ATR(14) trail gap"] == "₹8.00"
     assert metric_values["Round-trip fees"].startswith("₹")
     assert metric_values["Net reward-to-risk"].endswith(":1")
+
+
+def test_backtester_shows_portfolio_metrics_and_split_periods() -> None:
+    app_path = Path(__file__).resolve().parents[1] / "app.py"
+    dates = pd.to_datetime(["2022-01-03", "2024-12-31", "2025-01-03"])
+    history = pd.DataFrame(
+        {
+            "open": [100.0, 100.0, 100.0],
+            "high": [101.0, 101.0, 101.0],
+            "low": [99.0, 99.0, 99.0],
+            "close": [100.0, 100.0, 100.0],
+            "volume": [100_000, 100_000, 100_000],
+        },
+        index=dates,
+    )
+    backtest_data = BacktestData(
+        {"BEL": history},
+        history,
+        ("BEL", "^NSEI"),
+        (),
+        False,
+    )
+    trades = pd.DataFrame(
+        [
+            {
+                "symbol": "BEL",
+                "entry_date": pd.Timestamp("2022-01-02"),
+                "exit_date": pd.Timestamp("2022-01-03"),
+                "entry_price": 100.0,
+                "exit_price": 110.0,
+                "quantity": 10,
+                "exit_reason": "target",
+                "bars_held": 2,
+                "fees": 50.0,
+                "net_pnl": 300.0,
+            },
+            {
+                "symbol": "BEL",
+                "entry_date": pd.Timestamp("2025-01-02"),
+                "exit_date": pd.Timestamp("2025-01-03"),
+                "entry_price": 100.0,
+                "exit_price": 90.0,
+                "quantity": 10,
+                "exit_reason": "stop loss",
+                "bars_held": 2,
+                "fees": 50.0,
+                "net_pnl": -100.0,
+            },
+        ]
+    )
+    result = BacktestResult(
+        trades,
+        pd.Series([50_000.0, 50_300.0, 50_200.0], index=dates, name="equity"),
+        win_rate=0.5,
+        profit_factor=3.0,
+        max_drawdown=-0.02,
+        net_pnl=200.0,
+        closed_trades=2,
+    )
+
+    class FakeTab:
+        def __init__(self, opened: bool) -> None:
+            self.open = opened
+
+        def __enter__(self) -> "FakeTab":
+            return self
+
+        def __exit__(self, *_: object) -> bool:
+            return False
+
+    with (
+        patch(
+            "streamlit.tabs",
+            return_value=[FakeTab(False), FakeTab(False), FakeTab(True), FakeTab(False)],
+        ),
+        patch(
+            "streamlit.button",
+            side_effect=lambda label, **_: label == "Fetch five-year data & run portfolio backtest",
+        ),
+        patch("core.backtest.load_nifty100_backtest_data", return_value=backtest_data),
+        patch("core.backtest.run_backtest", return_value=result) as run,
+    ):
+        app = AppTest.from_file(app_path).run(timeout=60)
+
+    assert not app.exception
+    assert {metric.label for metric in app.metric} >= {
+        "Total Trades",
+        "Win Rate (%)",
+        "Profit Factor",
+        "Net P&L After All Fees (₹)",
+        "Max Drawdown (%)",
+    }
+    assert len(app.dataframe) == 3
+    diagnostics = next(
+        frame.value
+        for frame in app.dataframe
+        if "Average winner (%)" in frame.value.columns
+    )
+    assert diagnostics.loc[0, "Average winner (%)"] == "+30.00%"
+    assert diagnostics.loc[0, "Average loser (%)"] == "-10.00%"
+    assert diagnostics.loc[0, "Average holding days"] == "2.0"
+    assert diagnostics.loc[0, "Total Upstox fees paid (₹)"] == "₹100.00"
+    assert run.call_args.kwargs["trade_capital"] == 25_000
+    assert run.call_args.kwargs["max_open_trades"] == 2
+    assert run.call_args.kwargs["slippage_bps"] == 10
 
 
 def test_scanner_displays_funnel_when_no_candidates_pass() -> None:
